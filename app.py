@@ -1,0 +1,1364 @@
+"""Wisata Jogja - Backend REST API (Flask + SQLite). Jalankan: python app.py"""
+import hashlib, hmac, json, os, random, re, sqlite3, string, time, uuid
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+import webhooks
+import integrations
+import db_turso
+
+from flask import Flask, Blueprint, Response, g, jsonify, request, send_from_directory
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# ── Konfigurasi ────────────────────────────────────────────────────────────────
+IS_VERCEL = bool(os.environ.get('VERCEL'))
+ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', 'admin123')
+DB = os.getenv('DB_PATH', '/tmp/wisata.db' if IS_VERCEL else 'wisata.db')
+SECRET_KEY = os.getenv('SECRET_KEY', '')
+ADMIN_EMAIL = os.getenv('ADMIN_EMAIL', 'admin@wisatajogja.id')
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'Admin12345')
+PAYMENT_WINDOW_MIN = 15  # Menit kedaluwarsa pembayaran simulasi
+WEEKEND_SURCHARGE = int(os.getenv('WEEKEND_SURCHARGE', '5000'))  # 0 = nonaktif
+
+if not SECRET_KEY:
+    import secrets
+    SECRET_KEY = secrets.token_hex(32)
+    print("⚠️  SECRET_KEY tidak di-set. Gunakan env SECRET_KEY untuk produksi.")
+
+if ADMIN_PASSWORD == 'Admin12345':
+    print("⚠️  Gunakan env ADMIN_PASSWORD untuk mengganti password admin default.")
+
+app = Flask(__name__, static_folder=None, static_url_path=None)
+api_bp = Blueprint('api', __name__)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PUBLIC_DIR = os.path.join(BASE_DIR, 'public')
+
+# ── Serializer Token ────────────────────────────────────────────────────────────
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+_ser = URLSafeTimedSerializer(SECRET_KEY)
+TOKEN_MAX_AGE = 7 * 24 * 3600  # 7 hari
+
+def make_token(user_id):
+    return _ser.dumps(user_id, salt='auth')
+
+def verify_token(token):
+    try:
+        return _ser.loads(token, salt='auth', max_age=TOKEN_MAX_AGE)
+    except (BadSignature, SignatureExpired):
+        return None
+
+# ── Rate Limiter Login ──────────────────────────────────────────────────────────
+_login_fails = defaultdict(list)
+
+def is_rate_limited(ip):
+    now = time.time()
+    _login_fails[ip] = [t for t in _login_fails[ip] if now - t < 60]
+    return len(_login_fails[ip]) >= 5
+
+def record_fail(ip):
+    _login_fails[ip].append(time.time())
+
+# ── Schema ──────────────────────────────────────────────────────────────────────
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS regions(slug TEXT PRIMARY KEY, name TEXT, tagline TEXT);
+CREATE TABLE IF NOT EXISTS destinations(id INTEGER PRIMARY KEY AUTOINCREMENT, region TEXT, name TEXT, description TEXT,
+  price_label TEXT, price INTEGER, price_max INTEGER, price_weekend INTEGER, photos TEXT DEFAULT '[]', daily_quota INTEGER DEFAULT 500);
+CREATE TABLE IF NOT EXISTS bookings(code TEXT PRIMARY KEY, destination_id INTEGER, visit_date TEXT, qty INTEGER, tier TEXT,
+  unit_price INTEGER, total INTEGER, name TEXT, email TEXT, phone TEXT, status TEXT DEFAULT 'PAID',
+  refund_amount INTEGER DEFAULT 0, refund_reason TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL, role TEXT DEFAULT 'user', created_at TEXT);
+"""
+
+def db():
+    if 'db' not in g:
+        g.db = db_turso.connect(DB)
+    return g.db
+
+@app.teardown_appcontext
+def close(_):
+    if 'db' in g: g.db.close()
+
+def init():
+    c = db_turso.connect(DB)
+    try:
+        c.executescript(SCHEMA)
+        # Lock migrations and seeding across concurrent serverless cold starts.
+        c.execute("BEGIN IMMEDIATE")
+        # Upgrade database lama: tambah kolom via ALTER TABLE (dicek dengan PRAGMA)
+        cols = [row[1] for row in c.execute("PRAGMA table_info(bookings)").fetchall()]
+        if 'user_id' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id)")
+        if 'expires_at' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN expires_at TEXT")
+        if 'paid_at' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN paid_at TEXT")
+        if 'payment_method' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN payment_method TEXT")
+        if 'pending_visit_date' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN pending_visit_date TEXT")
+        if 'pending_unit_price' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN pending_unit_price INTEGER")
+        if 'due_amount' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN due_amount INTEGER")
+        if 'source' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN source TEXT DEFAULT 'web'")
+            c.execute("UPDATE bookings SET source='web' WHERE source IS NULL")
+        for extra_col in ('payment_reference', 'confirm_key', 'confirm_fingerprint'):
+            if extra_col not in cols:
+                c.execute(f"ALTER TABLE bookings ADD COLUMN {extra_col} TEXT")
+        if 'external_ref' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN external_ref TEXT")
+        if 'idempotency_key' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN idempotency_key TEXT")
+        if 'request_fingerprint' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN request_fingerprint TEXT")
+        if 'offer_id' not in cols:
+            c.execute("ALTER TABLE bookings ADD COLUMN offer_id TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_source_external_ref ON bookings(source, external_ref) WHERE external_ref IS NOT NULL")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
+        # Keep migration and seed in the same transaction.
+        # Isi data awal (idempotent: hanya jika tabel kosong)
+        if not c.execute('SELECT 1 FROM regions').fetchone():
+            d = json.load(open(os.path.join(BASE_DIR, 'data', 'destinations.json')))
+            c.executemany('INSERT INTO regions VALUES(?,?,?)', [(r['slug'], r['name'], r['tagline']) for r in d['regions']])
+            c.executemany('INSERT INTO destinations(id,region,name,description,price_label,price,price_max,price_weekend,photos) VALUES(?,?,?,?,?,?,?,?,?)',
+                [(x['id'], x['region'], x['name'], x['description'], x['price_label'], x['price'], x['price_max'], x['price_weekend'], json.dumps(x['photos'])) for x in d['destinations']])
+        # Admin otomatis
+        if not c.execute('SELECT 1 FROM users WHERE email=?', (ADMIN_EMAIL,)).fetchone():
+            c.execute("INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
+                ('Admin', ADMIN_EMAIL, generate_password_hash(ADMIN_PASSWORD), 'admin', datetime.now().isoformat(timespec='seconds')))
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+# ── Error Codes & Helpers ────────────────────────────────────────────────────────
+ERROR_CODES = {
+    400: 'VALIDATION_ERROR',
+    401: 'UNAUTHORIZED',
+    403: 'FORBIDDEN',
+    404: 'NOT_FOUND',
+    409: 'CONFLICT',
+    410: 'GONE',
+    422: 'UNPROCESSABLE',
+    429: 'RATE_LIMITED',
+    500: 'INTERNAL_ERROR',
+    502: 'UPSTREAM_ERROR',
+    503: 'INTEGRATION_NOT_CONFIGURED',
+}
+
+def dest(row):
+    d = dict(row); d['photos'] = json.loads(d['photos'] or '[]'); return d
+
+def err(msg, code=400, err_code=None):
+    c = err_code or ERROR_CODES.get(code, 'INTERNAL_ERROR' if code >= 500 else 'VALIDATION_ERROR')
+    return jsonify(error=msg, code=c), code
+
+@app.errorhandler(404)
+def handle_404(e):
+    return jsonify(error="Tidak ditemukan", code="NOT_FOUND"), 404
+
+@app.errorhandler(405)
+def handle_405(e):
+    return jsonify(error="Metode tidak diizinkan", code="VALIDATION_ERROR"), 405
+
+@app.errorhandler(500)
+def handle_500(e):
+    return jsonify(error="Terjadi kesalahan pada server", code="INTERNAL_ERROR"), 500
+
+@app.errorhandler(HTTPException)
+def handle_http_exception(e):
+    code_str = ERROR_CODES.get(e.code, 'VALIDATION_ERROR' if e.code < 500 else 'INTERNAL_ERROR')
+    return jsonify(error=e.description or str(e), code=code_str), e.code
+
+@app.errorhandler(Exception)
+def handle_exception(e):
+    app.logger.error(f"Unhandled exception: {e}")
+    return jsonify(error="Terjadi kesalahan pada server", code="INTERNAL_ERROR"), 500
+
+@app.before_request
+def assign_request_id():
+    g.request_id = request.headers.get('X-Request-Id') or str(uuid.uuid4())
+    app.logger.info(f"[{g.request_id}] {request.method} {request.path}")
+
+@app.after_request
+def handle_cors_and_request_id(response):
+    req_id = getattr(g, 'request_id', None) or str(uuid.uuid4())
+    response.headers['X-Request-Id'] = req_id
+    
+    cors_env = os.environ.get('CORS_ORIGINS', '').strip()
+    origins = [o.strip() for o in cors_env.split(',') if o.strip()] if cors_env else []
+    
+    if request.path.startswith('/api'):
+        eff_method = request.headers.get('Access-Control-Request-Method', request.method)
+        if not origins:
+            if eff_method not in ('GET', 'HEAD'):
+                response.headers.pop('Access-Control-Allow-Origin', None)
+                response.headers.pop('Access-Control-Allow-Methods', None)
+                response.headers.pop('Access-Control-Allow-Headers', None)
+        else:
+            req_origin = request.headers.get('Origin')
+            if req_origin not in origins and '*' not in origins:
+                response.headers.pop('Access-Control-Allow-Origin', None)
+                response.headers.pop('Access-Control-Allow-Methods', None)
+                response.headers.pop('Access-Control-Allow-Headers', None)
+    return response
+
+def admin_only():
+    """Menerima header X-Admin-Token ATAU token user dengan role admin."""
+    token = request.headers.get('X-Admin-Token')
+    if token:
+        if (IS_VERCEL or os.getenv('FLASK_ENV') == 'production') and token in ('admin123', 'admin', 'password'):
+            app.logger.warning("Kredensial X-Admin-Token default ditolak pada lingkungan produksi.")
+            return False
+        if token == ADMIN_TOKEN:
+            return True
+    u = current_user()
+    return u and u['role'] == 'admin'
+
+# ── Partner Auth & Rate Limiting ──────────────────────────────────────────────
+_partner_reqs = defaultdict(list)
+
+def parse_partner_keys():
+    raw = os.getenv('PARTNER_KEYS', '').strip()
+    m = {}
+    if raw:
+        for item in raw.split(','):
+            item = item.strip()
+            if not item or ':' not in item:
+                continue
+            partner, key = item.split(':', 1)
+            partner, key = partner.strip(), key.strip()
+            if len(key) < 24:
+                print(f"⚠️  Peringatan: Kunci partner '{partner}' kurang dari 24 karakter (diabaikan).")
+            else:
+                m[partner] = key
+    return m
+
+# Run once at startup
+parse_partner_keys()
+
+def current_partner():
+    auth = request.headers.get('Authorization', '')
+    if not auth.startswith('Bearer '):
+        return None
+    token = auth[7:].strip()
+    partner_map = parse_partner_keys()
+    for partner, key in partner_map.items():
+        if hmac.compare_digest(key, token):
+            return partner
+    return None
+
+def check_partner_rate_limit(partner_name):
+    now = time.time()
+    _partner_reqs[partner_name] = [t for t in _partner_reqs[partner_name] if now - t < 60]
+    if len(_partner_reqs[partner_name]) >= 120:
+        oldest = _partner_reqs[partner_name][0]
+        retry_after = max(1, int(60 - (now - oldest)))
+        return False, retry_after
+    _partner_reqs[partner_name].append(now)
+    return True, 0
+
+def require_partner():
+    p = current_partner()
+    if not p:
+        return None, err('Partner API key tidak valid atau tidak disertakan', 401)
+    allowed, retry_after = check_partner_rate_limit(p)
+    if not allowed:
+        resp, status = err('Batas permintaan partner terlampaui (120 req/menit)', 429)
+        resp.headers['Retry-After'] = str(retry_after)
+        return None, (resp, status)
+    return p, None
+
+def current_user():
+    """Ambil user dari Bearer token. Resolver mencoba kunci partner dulu, lalu token pengguna."""
+    if current_partner():
+        return None
+    auth = request.headers.get('Authorization', '')
+    if not auth.startswith('Bearer '):
+        return None
+    uid = verify_token(auth[7:])
+    if not uid:
+        return None
+    row = db().execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
+    return dict(row) if row else None
+
+def require_login():
+    u = current_user()
+    if not u:
+        return err('Login diperlukan', 401)
+    return u
+
+def unit_price(d, visit, tier):
+    """Satu fungsi harga untuk kalender, booking, dan ubah tanggal."""
+    is_we = visit.weekday() >= 5  # Sabtu=5, Minggu=6
+    if tier == 'plus' and d['price_max']:
+        base = d['price_max']
+        if is_we and WEEKEND_SURCHARGE > 0 and base > 0:
+            return base + WEEKEND_SURCHARGE
+        return base
+    if d['price_weekend'] and is_we:
+        return d['price_weekend']  # Tarif spreadsheet sudah final
+    base = d['price'] or 0
+    if is_we and WEEKEND_SURCHARGE > 0 and base > 0:
+        return base + WEEKEND_SURCHARGE
+    return base
+
+def is_weekend_date(visit):
+    return visit.weekday() >= 5
+
+def weekend_note(d, visit):
+    """Keterangan legend akhir pekan untuk frontend."""
+    if not is_weekend_date(visit) or WEEKEND_SURCHARGE <= 0:
+        return None
+    if d['price_weekend']:
+        return 'Tarif akhir pekan'
+    base = d['price'] or 0
+    if base <= 0:
+        return None
+    return f'Akhir pekan +Rp{WEEKEND_SURCHARGE:,}'
+
+def now_iso():
+    return datetime.now().isoformat(timespec='seconds')
+
+def expire_stale():
+    """Lazy expiry (tanpa job, cocok untuk Vercel):
+    - PENDING lewat waktu -> EXPIRED
+    - PAID dengan pending_visit_date lewat waktu -> buang pending, tanggal lama tetap
+    """
+    now = now_iso()
+    db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE status='PENDING' AND expires_at IS NOT NULL AND expires_at < ?",
+        (now, now))
+    db().execute("UPDATE bookings SET pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, updated_at=? WHERE status='PAID' AND pending_visit_date IS NOT NULL AND expires_at IS NOT NULL AND expires_at < ?",
+        (now, now))
+    db().commit()
+
+def sold(dest_id, day, exclude=None):
+    """Kuota terjual = PAID + PENDING yang belum kedaluwarsa."""
+    r = db().execute("""SELECT COALESCE(SUM(qty),0) FROM bookings
+        WHERE destination_id=? AND visit_date=? AND code!=?
+          AND (status='PAID' OR (status='PENDING' AND expires_at IS NOT NULL AND expires_at > ?))""",
+        (dest_id, day, exclude or '', now_iso())).fetchone()
+    return r[0]
+
+def parse_visit(s):
+    try: v = date.fromisoformat(s)
+    except Exception: return None, 'Tanggal kunjungan tidak valid (format YYYY-MM-DD)'
+    if v < date.today(): return None, 'Tanggal kunjungan tidak boleh di masa lalu'
+    return v, None
+
+def safe_user(u):
+    """Return user dict tanpa password_hash."""
+    return {k: v for k, v in u.items() if k != 'password_hash'}
+
+# ── Auth Endpoints ──────────────────────────────────────────────────────────────
+@api_bp.post('/auth/register')
+def register():
+    b = request.get_json(force=True) or {}
+    name = (b.get('name') or '').strip()
+    email = (b.get('email') or '').strip().lower()
+    password = b.get('password') or ''
+    if not name: return err('Nama wajib diisi')
+    if not re.match(r'^[^@]+@[^@]+\.[^@]+$', email): return err('Format email tidak valid')
+    if len(password) < 8: return err('Password minimal 8 karakter', 400)
+    if db().execute('SELECT 1 FROM users WHERE email=?', (email,)).fetchone():
+        return err('Email sudah terdaftar', 409)
+    phash = generate_password_hash(password)
+    cur = db().execute("INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
+        (name, email, phash, 'user', datetime.now().isoformat(timespec='seconds')))
+    db().commit()
+    uid = cur.lastrowid
+    u = dict(db().execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone())
+    token = make_token(uid)
+    return jsonify(token=token, user=safe_user(u)), 201
+
+@api_bp.post('/auth/login')
+def login():
+    ip = request.remote_addr
+    if is_rate_limited(ip):
+        return err('Terlalu banyak percobaan login. Coba lagi dalam 1 menit.', 429)
+    b = request.get_json(force=True) or {}
+    email = (b.get('email') or '').strip().lower()
+    password = b.get('password') or ''
+    row = db().execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+    if not row or not check_password_hash(row['password_hash'], password):
+        record_fail(ip)
+        return err('Email atau kata sandi salah', 401)
+    u = dict(row)
+    token = make_token(u['id'])
+    return jsonify(token=token, user=safe_user(u))
+
+@api_bp.get('/auth/me')
+def me():
+    u = require_login()
+    if isinstance(u, tuple): return u
+    return jsonify(safe_user(u))
+
+@api_bp.post('/auth/logout')
+def logout():
+    return '', 204
+
+# ── Health ──────────────────────────────────────────────────────────────────────
+@api_bp.get('/health')
+def health():
+    return jsonify({
+        "status": "ok",
+        "service": "wisata",
+        "version": "1.0.0",
+        "time": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    })
+
+# ── Wilayah & Destinasi ─────────────────────────────────────────────────────────
+@api_bp.get('/regions')
+def regions():
+    rows = db().execute('SELECT r.*, (SELECT COUNT(*) FROM destinations d WHERE d.region=r.slug) AS total FROM regions r').fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@api_bp.get('/destinations')
+def list_dest():
+    q = request.args.get('q', '').strip()
+    reg = request.args.get('region')
+    ids_param = request.args.get('ids')
+    
+    where = ['1=1']
+    args = []
+    if q:
+        where.append('name LIKE ?')
+        args.append(f'%{q}%')
+    if reg:
+        where.append('region=?')
+        args.append(reg)
+    if ids_param is not None:
+        ids = []
+        for x in ids_param.split(','):
+            x = x.strip()
+            if x.isdigit():
+                ids.append(int(x))
+        ids = ids[:50]
+        if ids:
+            placeholders = ','.join('?' for _ in ids)
+            where.append(f'id IN ({placeholders})')
+            args.extend(ids)
+        else:
+            where.append('1=0')
+            
+    where_sql = ' AND '.join(where)
+    count_row = db().execute(f'SELECT COUNT(*) FROM destinations WHERE {where_sql}', args).fetchone()
+    total_count = count_row[0] if count_row else 0
+    
+    has_limit = 'limit' in request.args
+    has_offset = 'offset' in request.args
+    
+    sql = f'SELECT * FROM destinations WHERE {where_sql} ORDER BY id'
+    query_args = list(args)
+    if has_limit or has_offset:
+        try:
+            limit = int(request.args.get('limit', 100))
+        except (ValueError, TypeError):
+            limit = 100
+        limit = max(1, min(limit, 200))
+        try:
+            offset = int(request.args.get('offset', 0))
+        except (ValueError, TypeError):
+            offset = 0
+        offset = max(0, offset)
+        sql += ' LIMIT ? OFFSET ?'
+        query_args.extend([limit, offset])
+        
+    rows = db().execute(sql, query_args).fetchall()
+    resp = jsonify([dest(r) for r in rows])
+    resp.headers['X-Total-Count'] = str(total_count)
+    return resp
+
+@api_bp.get('/destinations/<int:id>')
+def get_dest(id):
+    r = db().execute('SELECT * FROM destinations WHERE id=?', (id,)).fetchone()
+    return jsonify(dest(r)) if r else err('Wisata tidak ditemukan', 404)
+
+FIELDS = ['region', 'name', 'description', 'price_label', 'price', 'price_max', 'price_weekend', 'daily_quota']
+
+@api_bp.post('/destinations')
+def create_dest():
+    if not admin_only(): return err('Akses ditolak', 403)
+    b = request.get_json(force=True)
+    if not b.get('name') or not b.get('region'): return err('name dan region wajib diisi')
+    vals = [b.get(f) for f in FIELDS]
+    cur = db().execute(f"INSERT INTO destinations({','.join(FIELDS)},photos) VALUES({','.join('?'*len(FIELDS))},?)", vals + [json.dumps(b.get('photos', []))])
+    db().commit(); return get_dest(cur.lastrowid), 201
+
+@api_bp.put('/destinations/<int:id>')
+def update_dest(id):
+    if not admin_only(): return err('Akses ditolak', 403)
+    b = request.get_json(force=True); sets = [f for f in FIELDS + ['photos'] if f in b]
+    if not sets: return err('Tidak ada field yang diubah')
+    vals = [json.dumps(b[f]) if f == 'photos' else b[f] for f in sets]
+    db().execute(f"UPDATE destinations SET {','.join(f+'=?' for f in sets)} WHERE id=?", vals + [id]); db().commit()
+    return get_dest(id)
+
+@api_bp.delete('/destinations/<int:id>')
+def delete_dest(id):
+    if not admin_only(): return err('Akses ditolak', 403)
+    if db().execute("SELECT 1 FROM bookings WHERE destination_id=? AND status='PAID'", (id,)).fetchone():
+        return err('Masih ada pesanan aktif untuk wisata ini', 409)
+    db().execute('DELETE FROM destinations WHERE id=?', (id,)); db().commit(); return '', 204
+
+@api_bp.get('/destinations/<int:id>/calendar')
+def calendar(id):
+    expire_stale()
+    r = db().execute('SELECT * FROM destinations WHERE id=?', (id,)).fetchone()
+    if not r: return err('Wisata tidak ditemukan', 404)
+    try: y, m = map(int, request.args.get('month', date.today().strftime('%Y-%m')).split('-')); d0 = date(y, m, 1)
+    except Exception: return err('month harus YYYY-MM')
+    out, d = [], d0
+    while d.month == m:
+        is_we = d.weekday() >= 5
+        price_plus = r['price_max']
+        if is_we and WEEKEND_SURCHARGE > 0 and price_plus and price_plus > 0:
+            price_plus += WEEKEND_SURCHARGE
+        out.append(dict(date=d.isoformat(), price=unit_price(r, d, 'base'), price_plus=price_plus,
+                        past=d < date.today(), is_weekend=is_we,
+                        remaining=max(0, r['daily_quota'] - sold(id, d.isoformat())),
+                        weekend_note=weekend_note(r, d)))
+        d += timedelta(days=1)
+    return jsonify(out)
+
+@api_bp.get('/destinations/<int:id>/availability')
+def destination_availability(id):
+    expire_stale()
+    d = db().execute('SELECT * FROM destinations WHERE id=?', (id,)).fetchone()
+    if not d:
+        return err('Wisata tidak ditemukan', 404)
+    date_str = request.args.get('date', '').strip()
+    if not date_str:
+        return err('Parameter date wajib diisi (format YYYY-MM-DD)', 400)
+    visit, e = parse_visit(date_str)
+    if e:
+        return err(e, 400)
+    try:
+        qty = int(request.args.get('qty', 1))
+        if qty < 1:
+            return err('qty minimal 1', 400)
+    except (ValueError, TypeError):
+        return err('qty harus berupa angka bulat', 400)
+    tier = request.args.get('tier', 'base')
+    rem = max(0, d['daily_quota'] - sold(d['id'], visit.isoformat()))
+    avail = (rem >= qty)
+    up = unit_price(d, visit, tier)
+    is_we = is_weekend_date(visit)
+    return jsonify({
+        "destination_id": d['id'],
+        "date": visit.isoformat(),
+        "qty": qty,
+        "available": avail,
+        "remaining": rem,
+        "unit_price": up,
+        "total": up * qty,
+        "currency": "IDR",
+        "is_weekend": is_we
+    })
+
+@api_bp.get('/destinations/<int:id>/hotels')
+def destination_hotels(id):
+    d = db().execute('SELECT * FROM destinations WHERE id=?', (id,)).fetchone()
+    if not d:
+        return err('Wisata tidak ditemukan', 404)
+        
+    wisata_region = d['region']
+    hotel_region = integrations.WISATA_TO_HOTEL_REGION.get(wisata_region)
+    if not hotel_region:
+        return err('Wilayah tidak dikenal', 422, 'UNPROCESSABLE')
+        
+    try:
+        limit = int(request.args.get('limit', 6))
+        if limit < 1:
+            limit = 6
+        elif limit > 20:
+            limit = 20
+    except (ValueError, TypeError):
+        limit = 6
+        
+    try:
+        url, key, path = integrations.get_hotel_config()
+        timeout = integrations.get_hotel_timeout()
+        if not url:
+            return err('Integrasi hotel belum dikonfigurasi', 503, 'INTEGRATION_NOT_CONFIGURED')
+            
+        params = {'city': hotel_region, 'region': hotel_region}
+        raw_hotels = integrations.http_get(url, path, params=params, api_key=key, timeout=timeout)
+        
+        if isinstance(raw_hotels, dict) and raw_hotels.get('error'):
+            if raw_hotels.get('code') == 'INVALID_REGION':
+                raw_hotels = []
+            else:
+                return err('Layanan hotel sedang tidak dapat diakses', 502, 'UPSTREAM_ERROR')
+                
+        if isinstance(raw_hotels, dict):
+            for k in ('data', 'hotels', 'items'):
+                if k in raw_hotels and isinstance(raw_hotels[k], list):
+                    raw_hotels = raw_hotels[k]
+                    break
+        if not isinstance(raw_hotels, list):
+            raw_hotels = []
+            
+        normalized = []
+        for h in raw_hotels:
+            if isinstance(h, dict):
+                norm = integrations.normalize_hotel(h, base_url=url)
+                if norm:
+                    normalized.append(norm)
+                    
+        hotels = normalized[:limit]
+        return jsonify({
+            "destination_id": id,
+            "region": wisata_region,
+            "hotel_region": hotel_region,
+            "source": "jogjastay",
+            "match": "region",
+            "count": len(hotels),
+            "hotels": hotels
+        }), 200
+        
+    except integrations.IntegrationNotConfiguredError:
+        return err('Integrasi hotel belum dikonfigurasi', 503, 'INTEGRATION_NOT_CONFIGURED')
+    except (integrations.UpstreamError, integrations.UpstreamNotFoundError):
+        return err('Layanan hotel sedang tidak dapat diakses', 502, 'UPSTREAM_ERROR')
+
+# ── Pemesanan ───────────────────────────────────────────────────────────────────
+def booking(row):
+    b = dict(row); v = date.fromisoformat(b['visit_date']); days = (v - date.today()).days
+    b['refundable_percent'] = refund_percent(days) if b['status'] == 'PAID' else 0
+    b['destination'] = db().execute('SELECT name, region FROM destinations WHERE id=?', (b['destination_id'],)).fetchone()
+    b['destination'] = dict(b['destination']) if b['destination'] else None
+    if 'source' not in b or b['source'] is None:
+        b['source'] = 'web'
+    return b
+
+PARTNER_PAYMENT_NOTE = 'Dicatat lunas oleh kanal partner (simulasi); tidak ada pembayaran melalui aplikasi ini.'
+
+def partner_booking(row):
+    b = dict(row)
+    d = db().execute('SELECT name, region FROM destinations WHERE id=?', (b['destination_id'],)).fetchone()
+    dest_name = d['name'] if d else ''
+    return {
+        "code": b['code'],
+        "destination_id": b['destination_id'],
+        "destination_name": dest_name,
+        "visit_date": b['visit_date'],
+        "qty": b['qty'],
+        "unit_price": b['unit_price'],
+        "total": b['total'],
+        "status": b['status'],
+        "source": b.get('source') or 'web',
+        "external_ref": b.get('external_ref'),
+        "refund_amount": b.get('refund_amount') or 0,
+        "created_at": b['created_at'],
+        "destination": {"name": dest_name, "region": d['region'] if d else ''} if d else None,
+        "name": b.get('name'),
+        "email": b.get('email'),
+        "phone": b.get('phone'),
+        "tier": b.get('tier', 'base'),
+        "updated_at": b.get('updated_at'),
+        # PAID pada pesanan partner = dicatat lunas oleh kanal partner (simulasi); bukan pembayaran lewat aplikasi ini.
+        "payment_note": PARTNER_PAYMENT_NOTE if (b.get('source') or 'web') != 'web' else None
+    }
+
+def refund_percent(days_left):
+    return 100 if days_left >= 3 else 50 if days_left >= 1 else 0
+
+def new_code(): return 'WJ-' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
+
+def one(code):
+    return db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()
+
+@api_bp.post('/bookings')
+def create_booking():
+    expire_stale()
+    u = require_login()
+    if isinstance(u, tuple): return u
+    b = request.get_json(force=True)
+    d = db().execute('SELECT * FROM destinations WHERE id=?', (b.get('destination_id'),)).fetchone()
+    if not d: return err('Wisata tidak ditemukan', 404)
+    visit, e = parse_visit(b.get('visit_date', ''))
+    if e: return err(e)
+    qty = int(b.get('qty', 0) or 0)
+    if not 1 <= qty <= 20: return err('Jumlah tiket 1-20')
+    # Nama dan email dari akun jika tidak dikirim
+    name = (b.get('name') or u['name']).strip()
+    email = (b.get('email') or u['email']).strip().lower()
+    if not (name and '@' in email): return err('Nama dan email valid wajib diisi')
+    tier = 'plus' if b.get('tier') == 'plus' and d['price_max'] else 'base'
+    if sold(d['id'], visit.isoformat()) + qty > d['daily_quota']: return err('Kuota tanggal tersebut tidak mencukupi', 409)
+    up = unit_price(d, visit, tier); now = now_iso(); code = new_code()
+    expires_at = (datetime.now() + timedelta(minutes=PAYMENT_WINDOW_MIN)).isoformat(timespec='seconds')
+    db().execute('INSERT INTO bookings(code,destination_id,visit_date,qty,tier,unit_price,total,name,email,phone,status,refund_amount,refund_reason,created_at,updated_at,user_id,expires_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (code, d['id'], visit.isoformat(), qty, tier, up, up * qty, name, email, b.get('phone', ''), 'PENDING', 0, None, now, now, u['id'], expires_at, 'web'))
+    db().commit()
+    b_resp = booking(db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone())
+    webhooks.emit_event('booking.created', b_resp)
+    return jsonify(b_resp), 201
+
+@api_bp.get('/bookings')
+def list_bookings():
+    expire_stale()
+    u = current_user()
+    email_q, code_q = request.args.get('email', '').lower(), request.args.get('code', '')
+    # Admin bisa lihat semua dengan filter
+    if admin_only():
+        sql, args = 'SELECT * FROM bookings WHERE 1=1', []
+        if email_q: sql += ' AND email=?'; args.append(email_q)
+        if code_q: sql += ' AND code=?'; args.append(code_q)
+        return jsonify([booking(r) for r in db().execute(sql + ' ORDER BY created_at DESC', args)])
+    # User login: lihat pesanan milik sendiri
+    if u:
+        sql, args = 'SELECT * FROM bookings WHERE user_id=?', [u['id']]
+        if code_q: sql += ' AND code=?'; args.append(code_q)
+        return jsonify([booking(r) for r in db().execute(sql + ' ORDER BY created_at DESC', args)])
+    # Legacy: cari via email+kode tanpa login
+    if email_q or code_q:
+        sql, args = 'SELECT * FROM bookings WHERE 1=1', []
+        if email_q: sql += ' AND email=?'; args.append(email_q)
+        if code_q: sql += ' AND code=?'; args.append(code_q)
+        return jsonify([booking(r) for r in db().execute(sql + ' ORDER BY created_at DESC', args)])
+    return err('Login atau isi email/kode booking', 401)
+
+@api_bp.get('/bookings/<code>')
+def get_booking(code):
+    expire_stale()
+    r = one(code); return jsonify(booking(r)) if r else err('Booking tidak ditemukan', 404)
+
+def can_modify_booking(r):
+    """Cek apakah user boleh modify booking ini."""
+    if admin_only(): return True
+    u = current_user()
+    if u and r['user_id'] == u['id']: return True
+    return False
+
+PAYMENT_METHODS = {'qris', 'va_bca', 'va_bni', 'va_mandiri', 'gopay', 'ovo', 'dana'}
+
+def settle_pending(r, code, method):
+    """The one simulated payment of a PENDING ticket booking. Returns (booking_json, None) or (None, error_response)."""
+    if r['expires_at'] and r['expires_at'] < now_iso():
+        db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=?", (now_iso(), code))
+        db().commit()
+        return None, err('Waktu pembayaran habis', 410)
+    db().execute("UPDATE bookings SET status='PAID', paid_at=?, payment_method=?, updated_at=? WHERE code=?",
+        (now_iso(), method, now_iso(), code))
+    db().commit()
+    import mailer
+    b_resp = booking(db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone())
+    try:
+        mailer.send_booking_success(b_resp)
+        b_resp['email_sent'] = True
+    except Exception as ex:
+        app.logger.error(f"Mailer error: {ex}")
+        b_resp['email_sent'] = False
+    return b_resp, None
+
+@api_bp.post('/bookings/<code>/pay')
+def pay_booking(code):
+    expire_stale()
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    b = request.get_json(silent=True) or {}
+    method = b.get('method', '')
+    if method not in PAYMENT_METHODS:
+        return err('Metode pembayaran tidak valid')
+    # Kasus PENDING (booking baru)
+    if r['status'] == 'PENDING':
+        b_resp, e = settle_pending(r, code, method)
+        if e: return e
+        return jsonify(b_resp)
+    # Booking sudah EXPIRED (mungkin baru saja di-mark oleh expire_stale)
+    if r['status'] == 'EXPIRED':
+        return err('Waktu pembayaran habis', 410)
+    # Kasus PAID dengan pending_visit_date (Fase 3: bayar selisih)
+    if r['status'] == 'PAID' and r['pending_visit_date']:
+        if r['expires_at'] and r['expires_at'] < now_iso():
+            # Pending kedaluwarsa: buang pending, tanggal lama tetap
+            db().execute("UPDATE bookings SET pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, updated_at=? WHERE code=?",
+                (now_iso(), code))
+            db().commit()
+            return err('Waktu pembayaran habis', 410)
+        due = r['due_amount'] or 0
+        new_up = r['pending_unit_price'] or r['unit_price']
+        qty = r['qty']
+        db().execute("UPDATE bookings SET visit_date=?, unit_price=?, total=?, pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, paid_at=?, payment_method=?, updated_at=? WHERE code=?",
+            (r['pending_visit_date'], new_up, new_up * qty, now_iso(), method, now_iso(), code))
+        db().commit()
+        import mailer
+        b_resp = booking(db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone())
+        try: mailer.send_booking_update(b_resp)
+        except Exception as ex: app.logger.error(f"Mailer error: {ex}")
+        webhooks.emit_event('booking.rescheduled', b_resp)
+        return jsonify(b_resp)
+    return err('Booking tidak dapat dibayar', 409)
+
+@api_bp.get('/bookings/<code>/addon-offers')
+def addon_offers(code):
+    """Add-on recommendations for this ticket: only the ticket's region, dates around the visit."""
+    import addons
+    expire_stale()
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    provider = request.args.get('provider', '')
+    if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
+    if provider not in addons.configured(): return jsonify({'provider': provider, 'available': False, 'offers': []})
+    d = db().execute('SELECT region FROM destinations WHERE id=?', (r['destination_id'],)).fetchone()
+    try:
+        offers = addons.recommend(r['visit_date'], d['region'] if d else '', provider)
+    except (addons.Rejected, addons.Unknown):
+        return jsonify({'provider': provider, 'available': False, 'offers': []})
+    return jsonify({'provider': provider, 'available': True, 'regionId': 'diy:' + d['region'], 'offers': offers})
+
+@api_bp.get('/bookings/<code>/addons')
+def booking_addons(code):
+    """Status of the add-ons of this booking (read only, from our own journal; no provider call)."""
+    import addons
+    expire_stale()
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    conn = db()
+    return jsonify({'code': code, 'addons': [addons.public(x) for x in addons.list_orders(conn, code)]})
+
+@api_bp.post('/bookings/<code>/checkout')
+def checkout_basket(code):
+    """One basket: ticket + optional hotel/vehicle add-ons, ONE simulated payment (no money moves)."""
+    import addons
+    expire_stale()
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    b = request.get_json(silent=True) or {}
+    method = (b.get('payment') or {}).get('method', '')
+    if method not in PAYMENT_METHODS: return err('Metode pembayaran tidak valid')
+    reqs = b.get('addons') or []
+    if not isinstance(reqs, list) or len(reqs) > len(addons.PROVIDERS): return err('addons tidak valid')
+    seen, clean = set(), []
+    for a in reqs:
+        if not isinstance(a, dict) or a.get('provider') not in addons.PROVIDERS or a['provider'] in seen: return err('addons tidak valid')
+        if not isinstance(a.get('offerId'), str) or not a['offerId'] or len(a['offerId']) > 400: return err('offerId tidak valid')
+        if not isinstance(a.get('expectedTotalPrice'), int) or isinstance(a.get('expectedTotalPrice'), bool) or a['expectedTotalPrice'] < 0: return err('expectedTotalPrice tidak valid')
+        seen.add(a['provider']); clean.append({'provider': a['provider'], 'offerId': a['offerId'], 'expectedTotalPrice': a['expectedTotalPrice']})
+    if clean and b.get('consent') is not True: return err('Persetujuan pengiriman data kontak wajib untuk add-on', 400, 'CONSENT_REQUIRED')
+    if any(a['provider'] not in addons.configured() for a in clean): return err('Add-on belum tersedia', 503, 'ADDON_NOT_CONFIGURED')
+    conn = db()
+    addons.ensure(conn)
+    # Replay of a finished basket sends nothing.
+    if r['status'] == 'PAID':
+        rows = addons.list_orders(conn, code)
+        if not rows: return err('Booking sudah dibayar', 409)
+        if any(x['state'] in ('HELD', 'CONFIRM_PENDING', 'CONFIRM_UNKNOWN') for x in rows):
+            # Paid already; finish the confirms with the same keys (provider replays), never a new hold or key.
+            status, items = addons.run_checkout(conn, code, [{'provider': x['provider'], 'offerId': x['offer_id'], 'expectedTotalPrice': x['expected_total']} for x in rows],
+                                                {}, now_iso(), lambda: None)
+            return jsonify({'booking': booking(one(code)), 'addons': items, 'status': status})
+        return jsonify({'booking': booking(r), 'addons': [addons.public(x) for x in rows], 'status': 'REPLAY'})
+    if r['status'] != 'PENDING': return err('Booking tidak dapat dibayar', 409)
+    customer = {'name': r['name'], 'phone': (b.get('customer') or {}).get('phone') or r['phone'] or '', 'email': r['email']}
+    settled = {}
+    def pay_main():
+        resp, e = settle_pending(r, code, method)
+        if e: raise PermissionError('main booking expired')
+        settled['b'] = resp
+    try:
+        status, items = addons.run_checkout(conn, code, clean, customer, now_iso(), pay_main)
+    except PermissionError:
+        return err('Waktu pembayaran habis', 410)
+    if status == 'UNKNOWN' and 'b' not in settled:
+        return jsonify({'status': 'UNKNOWN', 'booking': booking(one(code)), 'addons': items,
+                        'message': 'Status add-on belum pasti; belum ada pembayaran. Ulangi permintaan yang sama.'}), 503
+    return jsonify({'booking': settled.get('b') or booking(one(code)), 'addons': items, 'status': status}), 200
+
+@api_bp.post('/bookings/<code>/cancel')
+def cancel_booking(code):
+    expire_stale()
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    if r['status'] != 'PENDING': return err('Hanya pesanan menunggu pembayaran yang dapat dibatalkan', 409)
+    db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=?", (now_iso(), code))
+    db().commit()
+    return jsonify(booking(db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()))
+
+@api_bp.put('/bookings/<code>')
+def update_booking(code):
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    if r['status'] != 'PAID': return err('Booking tidak dapat diubah', 409)
+    b = request.get_json(silent=True) or {}
+    # Hanya visit_date yang boleh dikirim
+    extra = set(b.keys()) - {'visit_date'}
+    if extra:
+        return err('Hanya tanggal kunjungan yang dapat diubah')
+    if 'visit_date' not in b:
+        return err('visit_date wajib diisi')
+    d = db().execute('SELECT * FROM destinations WHERE id=?', (r['destination_id'],)).fetchone()
+    # Tanggal lama dan baru harus >= besok
+    tomorrow = date.today() + timedelta(days=1)
+    try:
+        old_visit = date.fromisoformat(r['visit_date'])
+    except Exception:
+        return err('Tanggal lama tidak valid')
+    try:
+        new_visit = date.fromisoformat(b['visit_date'])
+    except Exception:
+        return err('Tanggal kunjungan tidak valid (format YYYY-MM-DD)')
+    if old_visit < tomorrow:
+        return err('Pesanan pada hari-H tidak dapat diubah tanggalnya')
+    if new_visit < tomorrow:
+        return err('Tanggal baru tidak boleh hari ini atau lampau')
+    if sold(d['id'], new_visit.isoformat(), code) + r['qty'] > d['daily_quota']:
+        return err('Kuota tidak mencukupi', 409)
+    now = now_iso()
+    new_up = unit_price(d, new_visit, r['tier'])
+    old_up = r['unit_price']
+    # Harga baru <= harga lama: tanggal langsung berubah, harga tetap
+    if new_up <= old_up:
+        db().execute('UPDATE bookings SET visit_date=?,updated_at=? WHERE code=?',
+            (new_visit.isoformat(), now, code))
+        db().commit()
+        import mailer
+        b_resp = get_booking(code).json
+        try: mailer.send_booking_update(b_resp)
+        except Exception as ex: app.logger.error(f"Mailer error: {ex}")
+        webhooks.emit_event('booking.rescheduled', b_resp)
+        return jsonify(b_resp)
+    # Harga baru > harga lama: simpan pending, minta pembayaran selisih
+    due = (new_up - old_up) * r['qty']
+    expires_at = (datetime.now() + timedelta(minutes=PAYMENT_WINDOW_MIN)).isoformat(timespec='seconds')
+    db().execute('UPDATE bookings SET pending_visit_date=?, pending_unit_price=?, due_amount=?, expires_at=?, updated_at=? WHERE code=?',
+        (new_visit.isoformat(), new_up, due, expires_at, now, code))
+    db().commit()
+    b_resp = get_booking(code).json
+    b_resp['requires_payment'] = True
+    b_resp['due_amount'] = due
+    b_resp['expires_at'] = expires_at
+    return jsonify(b_resp)
+
+@api_bp.post('/bookings/<code>/refund')
+def refund(code):
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if not can_modify_booking(r): return err('Akses ditolak', 403)
+    if r['status'] != 'PAID': return err('Booking sudah dibatalkan / di-refund', 409)
+    pct = refund_percent((date.fromisoformat(r['visit_date']) - date.today()).days)
+    if pct == 0: return err('Refund tidak tersedia pada hari kunjungan atau setelahnya', 422)
+    amount = r['total'] * pct // 100; reason = (request.get_json(silent=True) or {}).get('reason', '')
+    db().execute("UPDATE bookings SET status='REFUNDED', refund_amount=?, refund_reason=?, updated_at=? WHERE code=?",
+        (amount, reason, datetime.now().isoformat(timespec='seconds'), code))
+    db().commit()
+    import mailer
+    b_resp = get_booking(code).json
+    try: mailer.send_booking_refund(b_resp)
+    except Exception as ex: app.logger.error(f"Mailer error: {ex}")
+    webhooks.emit_event('booking.refunded', b_resp)
+    return jsonify(b_resp)
+
+@api_bp.delete('/bookings/<code>')
+def delete_booking(code):
+    if not admin_only(): return err('Akses ditolak', 403)
+    db().execute('DELETE FROM bookings WHERE code=?', (code,)); db().commit(); return '', 204
+
+# ── Partner Endpoints ───────────────────────────────────────────────────────────
+@api_bp.post('/partner/bookings')
+def partner_create_booking():
+    p, err_resp = require_partner()
+    if err_resp: return err_resp
+    
+    b = request.get_json(silent=True) or {}
+    fingerprint = hashlib.sha256(json.dumps(b, sort_keys=True, separators=(',', ':')).encode()).hexdigest() if b else None
+
+    idem_key = request.headers.get('Idempotency-Key', '').strip()
+    if idem_key:
+        row = db().execute('SELECT * FROM bookings WHERE source=? AND idempotency_key=?', (p, idem_key)).fetchone()
+        if row:
+            if row['request_fingerprint']:
+                if row['request_fingerprint'] != fingerprint:
+                    return err('Idempotency-Key digunakan dengan isi permintaan berbeda', 409, 'IDEMPOTENCY_CONFLICT')
+            else:
+                if (row['external_ref'] != (b.get('external_ref') or '').strip() or
+                    row['destination_id'] != b.get('destination_id') or
+                    row['qty'] != b.get('qty') or
+                    row['visit_date'] != b.get('visit_date')):
+                    return err('Idempotency-Key digunakan dengan isi permintaan berbeda', 409, 'IDEMPOTENCY_CONFLICT')
+            return jsonify(partner_booking(row)), 200
+
+    dest_id = b.get('destination_id')
+    try:
+        dest_id = int(dest_id)
+    except (ValueError, TypeError):
+        return err('Wisata tidak ditemukan', 404)
+    d = db().execute('SELECT * FROM destinations WHERE id=?', (dest_id,)).fetchone()
+    if not d:
+        return err('Wisata tidak ditemukan', 404)
+        
+    visit, e = parse_visit(b.get('visit_date', ''))
+    if e:
+        return err(e, 400)
+        
+    qty_raw = b.get('qty')
+    if qty_raw is None or isinstance(qty_raw, bool):
+        return err('Jumlah tiket harus berupa angka 1-20', 400)
+    try:
+        qty = int(qty_raw)
+        if not 1 <= qty <= 20:
+            return err('Jumlah tiket 1-20', 400)
+    except (ValueError, TypeError):
+        return err('Jumlah tiket harus berupa angka 1-20', 400)
+        
+    ext_ref = (b.get('external_ref') or '').strip()
+    if not ext_ref:
+        return err('external_ref wajib diisi', 400)
+        
+    existing_ext = db().execute('SELECT 1 FROM bookings WHERE source=? AND external_ref=?', (p, ext_ref)).fetchone()
+    if existing_ext:
+        return err('external_ref sudah digunakan', 409)
+        
+    cust = b.get('customer') or {}
+    name = (cust.get('name') or '').strip()
+    email = (cust.get('email') or '').strip().lower()
+    phone = (cust.get('phone') or '').strip()
+    if not name or not email or '@' not in email:
+        return err('Nama dan email valid wajib diisi', 400)
+        
+    tier = 'plus' if b.get('tier') == 'plus' and d['price_max'] else 'base'
+    if sold(d['id'], visit.isoformat()) + qty > d['daily_quota']:
+        return err('Kuota tanggal tersebut tidak mencukupi', 409)
+        
+    up = unit_price(d, visit, tier)
+    total = up * qty
+    now = now_iso()
+    code = new_code()
+    
+    db().execute("""INSERT INTO bookings(
+        code, destination_id, visit_date, qty, tier, unit_price, total,
+        name, email, phone, status, refund_amount, refund_reason,
+        created_at, updated_at, user_id, expires_at, paid_at,
+        payment_method, source, external_ref, idempotency_key, request_fingerprint
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+        code, d['id'], visit.isoformat(), qty, tier, up, total,
+        name, email, phone, 'PAID', 0, None,
+        now, now, None, None, now,
+        'partner', p, ext_ref, idem_key or None, fingerprint
+    ))
+    db().commit()
+    
+    row = db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()
+    b_resp = partner_booking(row)
+    
+    import mailer
+    try:
+        mailer.send_booking_success(b_resp)
+    except Exception as ex:
+        app.logger.error(f"Mailer error: {ex}")
+        
+    webhooks.emit_event('booking.created', b_resp)
+    return jsonify(b_resp), 201
+
+@api_bp.get('/partner/bookings/<code>')
+def partner_get_booking(code):
+    p, err_resp = require_partner()
+    if err_resp: return err_resp
+    
+    row = db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()
+    if not row or row['source'] != p:
+        return err('Booking tidak ditemukan', 404)
+        
+    return jsonify(partner_booking(row)), 200
+
+@api_bp.get('/partner/bookings')
+def partner_list_bookings():
+    p, err_resp = require_partner()
+    if err_resp: return err_resp
+    
+    ext_ref = request.args.get('external_ref', '').strip()
+    where = ['source=?']
+    args = [p]
+    if ext_ref:
+        where.append('external_ref=?')
+        args.append(ext_ref)
+        
+    where_sql = ' AND '.join(where)
+    count_row = db().execute(f'SELECT COUNT(*) FROM bookings WHERE {where_sql}', args).fetchone()
+    total_count = count_row[0] if count_row else 0
+    
+    try:
+        limit = int(request.args.get('limit', 100))
+    except (ValueError, TypeError):
+        limit = 100
+    limit = max(1, min(limit, 200))
+    try:
+        offset = int(request.args.get('offset', 0))
+    except (ValueError, TypeError):
+        offset = 0
+    offset = max(0, offset)
+    
+    sql = f'SELECT * FROM bookings WHERE {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?'
+    rows = db().execute(sql, args + [limit, offset]).fetchall()
+    
+    resp = jsonify([partner_booking(r) for r in rows])
+    resp.headers['X-Total-Count'] = str(total_count)
+    return resp
+
+@api_bp.put('/partner/bookings/<code>')
+def partner_update_booking(code):
+    p, err_resp = require_partner()
+    if err_resp: return err_resp
+    
+    r = one(code)
+    if not r or r['source'] != p:
+        return err('Booking tidak ditemukan', 404)
+    if r['status'] != 'PAID':
+        return err('Booking tidak dapat diubah', 409)
+        
+    b = request.get_json(silent=True) or {}
+    extra = set(b.keys()) - {'visit_date'}
+    if extra:
+        return err('Hanya tanggal kunjungan yang dapat diubah', 400)
+    if 'visit_date' not in b:
+        return err('visit_date wajib diisi', 400)
+        
+    d = db().execute('SELECT * FROM destinations WHERE id=?', (r['destination_id'],)).fetchone()
+    tomorrow = date.today() + timedelta(days=1)
+    try:
+        old_visit = date.fromisoformat(r['visit_date'])
+    except Exception:
+        return err('Tanggal lama tidak valid', 400)
+    try:
+        new_visit = date.fromisoformat(b['visit_date'])
+    except Exception:
+        return err('Tanggal kunjungan tidak valid (format YYYY-MM-DD)', 400)
+        
+    if old_visit < tomorrow:
+        return err('Pesanan pada hari-H tidak dapat diubah tanggalnya', 400)
+    if new_visit < tomorrow:
+        return err('Tanggal baru tidak boleh hari ini atau lampau', 400)
+        
+    if sold(d['id'], new_visit.isoformat(), code) + r['qty'] > d['daily_quota']:
+        return err('Kuota tidak mencukupi', 409)
+        
+    now = now_iso()
+    new_up = unit_price(d, new_visit, r['tier'])
+    old_up = r['unit_price']
+    
+    up_to_use = old_up if new_up <= old_up else new_up
+    total_to_use = up_to_use * r['qty'] if new_up > old_up else r['total']
+    
+    db().execute('UPDATE bookings SET visit_date=?, unit_price=?, total=?, updated_at=? WHERE code=?',
+        (new_visit.isoformat(), up_to_use, total_to_use, now, code))
+    db().commit()
+    
+    row = db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()
+    b_resp = partner_booking(row)
+    
+    import mailer
+    try:
+        mailer.send_booking_update(b_resp)
+    except Exception as ex:
+        app.logger.error(f"Mailer error: {ex}")
+        
+    webhooks.emit_event('booking.rescheduled', b_resp)
+    return jsonify(b_resp), 200
+
+@api_bp.post('/partner/bookings/<code>/refund')
+def partner_refund_booking(code):
+    p, err_resp = require_partner()
+    if err_resp: return err_resp
+    
+    r = one(code)
+    if not r or r['source'] != p:
+        return err('Booking tidak ditemukan', 404)
+    if r['status'] != 'PAID':
+        return err('Booking sudah dibatalkan / di-refund', 409)
+        
+    days = (date.fromisoformat(r['visit_date']) - date.today()).days
+    pct = refund_percent(days)
+    if pct == 0:
+        return err('Refund tidak tersedia pada hari kunjungan atau setelahnya', 422)
+        
+    amount = r['total'] * pct // 100
+    reason = (request.get_json(silent=True) or {}).get('reason', '')
+    now = now_iso()
+    
+    db().execute("UPDATE bookings SET status='REFUNDED', refund_amount=?, refund_reason=?, updated_at=? WHERE code=?",
+        (amount, reason, now, code))
+    db().commit()
+    
+    row = db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()
+    b_resp = partner_booking(row)
+    
+    import mailer
+    try:
+        mailer.send_booking_refund(b_resp)
+    except Exception as ex:
+        app.logger.error(f"Mailer error: {ex}")
+        
+    webhooks.emit_event('booking.refunded', b_resp)
+    return jsonify(b_resp), 200
+
+# ── Integrations Endpoints ─────────────────────────────────────────────────────
+@api_bp.get('/integrations/hotels')
+def integration_hotels():
+    try:
+        data = integrations.get_hotels(request.args.to_dict())
+        return jsonify(source='hotel', data=data), 200
+    except integrations.IntegrationNotConfiguredError:
+        return err('Integrasi hotel belum dikonfigurasi', 503, 'INTEGRATION_NOT_CONFIGURED')
+    except integrations.UpstreamError:
+        return err('Gagal menghubungi layanan hotel', 502, 'UPSTREAM_ERROR')
+
+@api_bp.get('/integrations/hotels/<hotel_id>')
+def integration_hotel_detail(hotel_id):
+    try:
+        url, key, path = integrations.get_hotel_config()
+        raw = integrations.get_hotel_detail(hotel_id)
+        if not isinstance(raw, dict):
+            return err('Hotel tidak ditemukan', 404)
+        if raw.get('error') and raw.get('code') in ('HOTEL_NOT_FOUND', 'NOT_FOUND'):
+            return err('Hotel tidak ditemukan', 404)
+            
+        norm = integrations.normalize_hotel(raw, base_url=url)
+        if not norm:
+            return err('Hotel tidak ditemukan', 404)
+            
+        norm['description'] = raw.get('description')
+        norm['area'] = raw.get('area')
+        norm['rooms'] = raw.get('rooms')
+        norm['source'] = 'jogjastay'
+        
+        return jsonify(norm), 200
+    except integrations.IntegrationNotConfiguredError:
+        return err('Integrasi hotel belum dikonfigurasi', 503, 'INTEGRATION_NOT_CONFIGURED')
+    except integrations.UpstreamNotFoundError:
+        return err('Hotel tidak ditemukan', 404)
+    except integrations.UpstreamError:
+        return err('Layanan hotel sedang tidak dapat diakses', 502, 'UPSTREAM_ERROR')
+
+@api_bp.get('/integrations/transport')
+def integration_transport():
+    try:
+        data = integrations.get_transport(request.args.to_dict())
+        return jsonify(source='transport', data=data), 200
+    except integrations.InvalidParamsError as e:
+        return err(str(e), 400, 'INVALID_PARAMS')
+    except integrations.IntegrationNotConfiguredError:
+        return err('Integrasi transportasi belum dikonfigurasi', 503, 'INTEGRATION_NOT_CONFIGURED')
+    except integrations.UpstreamError:
+        return err('Gagal menghubungi layanan transportasi', 502, 'UPSTREAM_ERROR')
+
+CRS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'crs-vocabulary.json')
+
+@api_bp.get('/semantic')
+def semantic():
+    """Kamus CRS lintas layanan (salinan byte-identik dari JogjaTrans, v0.1.1)."""
+    with open(CRS_FILE, 'rb') as f:
+        body = f.read()
+    resp = Response(body, mimetype='application/json')
+    resp.headers['Cache-Control'] = 'public, max-age=300'
+    return resp
+
+@api_bp.get('/integrations/status')
+def integration_status():
+    return jsonify(integrations.get_status()), 200
+
+# ── OpenAPI Spec & Swagger UI ──────────────────────────────────────────────────
+import openapi_spec
+
+@api_bp.get('/openapi.json')
+def openapi_json():
+    return jsonify(openapi_spec.get_openapi_spec())
+
+SWAGGER_HTML = """<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Wisata Jogja - Dokumentasi API</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css" />
+  <style>
+    body { margin: 0; padding: 0; background: #fafafa; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .fallback-banner {
+      background: #f0f4f8;
+      border-bottom: 1px solid #d0d7de;
+      padding: 10px 20px;
+      font-size: 14px;
+      color: #24292f;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .fallback-banner a {
+      color: #0969da;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .fallback-banner a:hover {
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <div class="fallback-banner">
+    <span>Wisata Jogja - Dokumentasi API (OpenAPI 3.0.3)</span>
+    <span>Cadangan spec JSON: <a href="/api/v1/openapi.json" target="_blank">/api/v1/openapi.json</a></span>
+  </div>
+  <div id="swagger-ui"></div>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-standalone-preset.js"></script>
+  <script>
+    window.onload = function() {
+      window.ui = SwaggerUIBundle({
+        url: "/api/v1/openapi.json",
+        dom_id: '#swagger-ui',
+        deepLinking: true,
+        presets: [
+          SwaggerUIBundle.presets.apis,
+          SwaggerUIStandalonePreset
+        ],
+        layout: "StandaloneLayout"
+      });
+    };
+  </script>
+</body>
+</html>"""
+
+@app.get('/api/docs')
+@app.get('/docs')
+def swagger_ui():
+    return SWAGGER_HTML, 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+@app.get('/')
+def index():
+    return send_from_directory(PUBLIC_DIR, 'index.html')
+
+@app.get('/static/<path:filename>')
+def static_files(filename):
+    return send_from_directory(os.path.join(PUBLIC_DIR, 'static'), filename)
+
+from flask_cors import CORS
+CORS(app, resources={r"/api/*": {
+    "origins": "*",
+    "allow_headers": ["Authorization", "Content-Type", "Idempotency-Key", "X-Admin-Token"],
+    "expose_headers": ["X-Request-Id", "X-Total-Count"],
+    "methods": ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"]
+}})
+
+# Contract 0.2 provider routes (/api/v1/interop/*): see interop.py and docs/INTEROP_0.2.md.
+import interop
+interop.attach(api_bp, dict(db=db, current_partner=current_partner, check_partner_rate_limit=check_partner_rate_limit,
+    unit_price=unit_price, sold=sold, expire_stale=expire_stale, now_iso=now_iso, new_code=new_code,
+    parse_visit=parse_visit, db_path=lambda: DB))
+
+app.register_blueprint(api_bp, url_prefix='/api')
+app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
+
+init()
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5000)), debug=not IS_VERCEL)
