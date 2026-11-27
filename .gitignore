@@ -1,0 +1,8 @@
+venv/
+.env
+wisata.db
+__pycache__/
+*.pyc
+*_backup*.html
+node_modules/
+
