@@ -1,0 +1,101 @@
+name: Contract 0.2 - isolated local wisata provider
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wisata
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install shared contract checker
+        working-directory: wisata/tools
+        run: npm ci --no-audit --no-fund
+      - name: Install provider dependencies
+        env:
+          PROVIDER: wisata
+        run: |
+          set -euo pipefail
+          case "$PROVIDER" in
+            hotel) cd hotel; npm ci --no-audit --no-fund ;;
+            transport) cd transport; npm install --no-audit --no-fund; cargo install worker-build --version 0.8.7 --locked; worker-build --release ;;
+            wisata) cd wisata; pip install -r requirements.txt ;;
+          esac
+      - name: Execute shared checker with two local partner identities and confirm
+        env:
+          PROVIDER: wisata
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          STATE=$(mktemp -d)
+          LOG="$STATE/provider.log"
+          PID=
+          cleanup() {
+            if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; fi
+            rm -rf "$STATE"
+          }
+          trap cleanup EXIT
+          TOKEN_A=local-fixture-partner-a-0123456789
+          TOKEN_B=local-fixture-partner-b-0123456789
+          SIGNING=local-only-contract-signing-key-0123456789
+          case "$PROVIDER" in
+            hotel)
+              cd "$ROOT/hotel"
+              node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const cfg=JSON.parse(fs.readFileSync('wrangler.jsonc','utf8'));
+          delete cfg.services; delete cfg.vars;
+          fs.writeFileSync('.wrangler-contract.jsonc',JSON.stringify(cfg));
+          JS
+              npx wrangler d1 execute jogjastay-db --config .wrangler-contract.jsonc --local --persist-to "$STATE" --file=db/schema.sql
+              npx wrangler d1 execute jogjastay-db --config .wrangler-contract.jsonc --local --persist-to "$STATE" --file=db/seed.sql
+              A_HASH=$(printf %s "$TOKEN_A" | sha256sum | cut -d' ' -f1)
+              B_HASH=$(printf %s "$TOKEN_B" | sha256sum | cut -d' ' -f1)
+              npx wrangler d1 execute jogjastay-db --config .wrangler-contract.jsonc --local --persist-to "$STATE" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-a','$A_HASH','local'),('fixture-b','$B_HASH','local');"
+              npx wrangler dev --config .wrangler-contract.jsonc --local --ip 127.0.0.1 --port 8787 --persist-to "$STATE" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$LOG" 2>&1 &
+              PID=$!
+              ;;
+            transport)
+              cd "$ROOT/transport"
+              sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-contract.toml
+              npx wrangler d1 execute jogjatrans-db --config .wrangler-contract.toml --local --persist-to "$STATE" --file=db/schema.sql
+              npx wrangler dev --config .wrangler-contract.toml --local --ip 127.0.0.1 --port 8787 --persist-to "$STATE" --var "INTEROP_PARTNER_HOTEL_TOKEN:$TOKEN_A" --var "INTEROP_PARTNER_WISATA_TOKEN:$TOKEN_B" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" > "$LOG" 2>&1 &
+              PID=$!
+              ;;
+            wisata)
+              cd "$ROOT/wisata"
+              export DB_PATH="$STATE/wisata.sqlite" PARTNER_KEYS="hotel:$TOKEN_A,transport:$TOKEN_B" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" INTEROP_DURABLE_STORAGE=true
+              python -c 'import app; app.init(); app.app.run(host="127.0.0.1",port=8787,debug=False,use_reloader=False)' > "$LOG" 2>&1 &
+              PID=$!
+              ;;
+          esac
+          READY=0
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:8787/api/v1/health >/dev/null 2>&1; then READY=1; break; fi
+            if ! kill -0 "$PID" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then cat "$LOG"; exit 1; fi
+          cd "$ROOT/wisata"
+          node tools/interop-contract-check.mjs --base http://127.0.0.1:8787 --token "$TOKEN_A" --token2 "$TOKEN_B" --region diy:kabupaten-sleman --confirm | tee "$ROOT/contract-$PROVIDER.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: contract-wisata
+          path: contract-*.txt
+          if-no-files-found: ignore
