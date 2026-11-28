@@ -2,7 +2,7 @@
   "functions": {
     "app.py": {
       "excludeFiles": "{venv/**,static/**,tests/**,test_*.py,*_backup*.py,*_backup*.html,data/*.xlsx,__pycache__/**}",
-      "includeFiles": "{data/destinations.json,public/index.html,crs-vocabulary.json}"
+      "includeFiles": "{data/destinations.json,public/index.html,crs-vocabulary.json,public/static/img/**,ops/asset-parts/**}"
     }
   }
 }
