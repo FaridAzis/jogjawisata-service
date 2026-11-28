@@ -1,0 +1,38 @@
+name: Package verified owned images for deployment
+on:
+  push:
+    branches: [ops/package-owned-assets-20261128]
+    paths: ['.github/workflows/package-assets.yml']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pack images into deterministic ZIP chunks
+        run: |
+          python3 - <<'PY'
+          import pathlib, zipfile, io, hashlib, json
+          root=pathlib.Path('public/static/img')
+          imgs=sorted(root.glob('*.jpg'))
+          assert len(imgs)==124
+          assert sum(p.stat().st_size for p in imgs)==5818960
+          data=io.BytesIO()
+          with zipfile.ZipFile(data,'w',zipfile.ZIP_STORED) as z:
+              for p in imgs:
+                  z.writestr(zipfile.ZipInfo(p.name),p.read_bytes())
+          raw=data.getvalue()
+          out=pathlib.Path('ops/asset-parts');out.mkdir(parents=True,exist_ok=True)
+          manifest=[]
+          for i,o in enumerate(range(0,len(raw),384000)):
+              chunk=raw[o:o+384000]
+              p=out/f'part-{i:02d}.bin';p.write_bytes(chunk)
+              manifest.append({'file':str(p),'size':len(chunk),'sha':hashlib.sha1(chunk).hexdigest()})
+          (out/'manifest.json').write_text(json.dumps({'archiveSha256':hashlib.sha256(raw).hexdigest(),'files':manifest},indent=2)+'\n')
+          print('Packaged 124 images into',len(manifest),'verified parts')
+          PY
+          git add -f ops/asset-parts
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Package owned image assets for deployment transfer"
+          git push origin HEAD:refs/heads/ops/package-owned-assets-20261128
