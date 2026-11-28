@@ -1,0 +1,85 @@
+{
+  "archiveSha256": "4b4d9c66aab52e3edab8552bcccbd047234f434c8b76963d9fd7caf10b48ad87",
+  "files": [
+    {
+      "file": "ops/asset-parts/part-00.bin",
+      "size": 384000,
+      "sha": "2c85532151e353496091f9c286dd39cbdb6dceef"
+    },
+    {
+      "file": "ops/asset-parts/part-01.bin",
+      "size": 384000,
+      "sha": "f31a7e9b2a51e901ddee760cd11ec5b970419fcf"
+    },
+    {
+      "file": "ops/asset-parts/part-02.bin",
+      "size": 384000,
+      "sha": "ef615d844fbcdebfbd66fcdb2e3565c27b447475"
+    },
+    {
+      "file": "ops/asset-parts/part-03.bin",
+      "size": 384000,
+      "sha": "221652a623048084939978df916caa6624d0e243"
+    },
+    {
+      "file": "ops/asset-parts/part-04.bin",
+      "size": 384000,
+      "sha": "acdf761aa9346fe502820adb81e736d4e95d3884"
+    },
+    {
+      "file": "ops/asset-parts/part-05.bin",
+      "size": 384000,
+      "sha": "348a44d31c58bb6159636e412d8230aa1c41ea53"
+    },
+    {
+      "file": "ops/asset-parts/part-06.bin",
+      "size": 384000,
+      "sha": "76f3ac32e6828073fe4844e1bd736db99a3372f5"
+    },
+    {
+      "file": "ops/asset-parts/part-07.bin",
+      "size": 384000,
+      "sha": "285c55116fc7a2b5d4548ca0ee888371feb3c87e"
+    },
+    {
+      "file": "ops/asset-parts/part-08.bin",
+      "size": 384000,
+      "sha": "500c913ffe446792c24f9573645f3dcaba097142"
+    },
+    {
+      "file": "ops/asset-parts/part-09.bin",
+      "size": 384000,
+      "sha": "65eab3474157521a4183fffc48b20db158371f2e"
+    },
+    {
+      "file": "ops/asset-parts/part-10.bin",
+      "size": 384000,
+      "sha": "3cc8f1ecb90cec9aa4793719206a329d7a125e7d"
+    },
+    {
+      "file": "ops/asset-parts/part-11.bin",
+      "size": 384000,
+      "sha": "8c4cb69ea254c2dedcd427d349ee6c56fc5658b7"
+    },
+    {
+      "file": "ops/asset-parts/part-12.bin",
+      "size": 384000,
+      "sha": "3959b84494257732ef6a4c7429cb8610bc0f7f74"
+    },
+    {
+      "file": "ops/asset-parts/part-13.bin",
+      "size": 384000,
+      "sha": "80f4534a6f70caad27670a0459d66039533a6b88"
+    },
+    {
+      "file": "ops/asset-parts/part-14.bin",
+      "size": 384000,
+      "sha": "dc3f3f1cc8a70b108e9ed48afb145a755941fce8"
+    },
+    {
+      "file": "ops/asset-parts/part-15.bin",
+      "size": 70354,
+      "sha": "fb0549bb85b2c0a77c793ba0d3adf560914475d0"
+    }
+  ]
+}
