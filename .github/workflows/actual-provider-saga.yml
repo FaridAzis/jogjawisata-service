@@ -1,0 +1,193 @@
+name: Actual local providers - JogjaTrip E8 E9
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/actual-provider-saga.yml']
+permissions:
+  contents: read
+jobs:
+  saga:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wisata
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FaridAzis/jogjastay-hotel-service
+          ref: aedad8fa080fa5f8060a60e496ce6cd25a3e8a8c
+          path: hotel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FaridAzis/jogjatrans-service
+          ref: a6053f842e12ec10d9c3abdd346e91b30fccef53
+          path: transport
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Sapexxx/jogjatrip-itinerary
+          ref: b269f1b2e53d032ab3bb4b97796aa2bccb157fe5
+          path: itinerary
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install local test dependencies
+        run: |
+          pip install -r wisata/requirements.txt
+          (cd hotel && npm ci --no-audit --no-fund)
+          (cd transport && npm install --no-audit --no-fund && cargo install worker-build --version 0.8.7 --locked && worker-build --release)
+          (cd itinerary/cloudflare && npm ci --no-audit --no-fund)
+          (cd itinerary/tools && npm ci --no-audit --no-fund)
+      - name: Start all actual provider implementations on loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          STATE=$(mktemp -d)
+          PIDS=()
+          cleanup() {
+            for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+            rm -rf "$STATE"
+          }
+          trap cleanup EXIT
+          export QA_TOKEN=local-saga-fixture-only-partner-0123456789
+          export QA_OTHER=local-saga-fixture-only-other-0123456789
+          SIGNING=local-saga-signing-fixture-only-0123456789
+          cd "$ROOT/hotel"
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const cfg=JSON.parse(fs.readFileSync('wrangler.jsonc','utf8'));
+          delete cfg.services; delete cfg.vars;
+          fs.writeFileSync('.wrangler-saga.jsonc',JSON.stringify(cfg));
+          JS
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/schema.sql
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/seed.sql
+          HASH=$(printf %s "$QA_TOKEN" | sha256sum | cut -d' ' -f1)
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-itinerary','$HASH','local');"
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
+          PIDS+=($!)
+          cd "$ROOT/transport"
+          sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
+          npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/schema.sql
+          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "INTEROP_PARTNER_ITINERARY_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/transport.log" 2>&1 &
+          PIDS+=($!)
+          cd "$ROOT/wisata"
+          DB_PATH="$STATE/wisata.sqlite" PARTNER_KEYS="itinerary:$QA_TOKEN,hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          PIDS+=($!)
+          for port in 8781 8782 8783; do
+            READY=0
+            for i in $(seq 1 120); do
+              if curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1; then READY=1; break; fi
+              sleep 1
+            done
+            if [ "$READY" -ne 1 ]; then cat "$STATE/"*.log; exit 1; fi
+          done
+          cd "$ROOT/itinerary"
+          node tools/interop-contract-check.mjs --base http://127.0.0.1:8782 --token "$QA_TOKEN" --token2 "$QA_OTHER" --region diy:kabupaten-sleman --confirm | tee "$ROOT/transport-contract-local.txt"
+          cd "$ROOT/itinerary/cloudflare"
+          cat > actual-provider-saga.mjs <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
+          import {createInteropClient} from './src/interop.ts';
+          import {createInteropJournal} from './src/interop-journal.ts';
+          import {createHoldSaga} from './src/interop-saga.ts';
+          const ports={hotel:8781,transport:8782,wisata:8783};
+          const kinds=['hotel','transport','wisata'];
+          const trace=[];
+          let fault=null, lost=false, offset=0;
+          const clients=Object.fromEntries(kinds.map(kind=>[kind,createInteropClient({
+            provider:kind,baseUrl:'https://'+kind+'.fixture.invalid',token:process.env.QA_TOKEN,timeoutMs:30000,capabilitiesTimeoutMs:10000,
+            async fetcher(url,init){
+              const u=new URL(url);
+              assert.equal(u.origin,'https://'+kind+'.fixture.invalid');
+              assert.ok(u.pathname.startsWith('/api/v1/interop/'));
+              const local=new URL(u.pathname+u.search,'http://127.0.0.1:'+ports[kind]);
+              const r=await fetch(local,{...init,redirect:'error'});
+              trace.push({kind,path:u.pathname,method:init.method,status:r.status});
+              if(fault===kind&&init.method==='POST'&&u.pathname.endsWith('/confirm')&&!lost){
+                assert.equal(r.status,200); await r.arrayBuffer(); lost=true;
+                return new Response(JSON.stringify({code:'UPSTREAM_TIMEOUT'}),{status:504,headers:{'Content-Type':'application/json'}});
+              }
+              return r;
+            }
+          })]));
+          for(const k of kinds){const c=await clients[k].capabilities();assert.equal(c.contract,'0.2.0');assert.equal(c.holds,true);}
+          const mf=new Miniflare(convertV4MiniflareOptions({modules:true,script:'export default {fetch(){return new Response("fixture")}}',d1Databases:{DB:'saga-local'}}));
+          try {
+            const db=await mf.getD1Database('DB');
+            for(const n of ['0001_init.sql','0002_interop_holds.sql']){
+              for(const s of readFileSync('migrations/'+n,'utf8').replace(/^--.*$/gm,'').split(';').map(x=>x.trim()).filter(Boolean))await db.prepare(s).run();
+            }
+            const now=()=>Date.now()+offset;
+            const lease=60000;
+            const journal=createInteropJournal(db,{now,leaseMs:lease});
+            const saga=createHoldSaga(journal,clients,{now,minTtlMs:60000,authorizeHold:async()=>true,authorizeConfirm:async()=>true,authorizeRecovery:async()=>true});
+            const token='c'.repeat(64);
+            const day=n=>new Date(Date.now()+n*86400000).toISOString().slice(0,10);
+            async function prepare(days, rejectThird=false){
+              const start=day(days),end=day(days+2),visit=day(days+1);
+              const queries={hotel:{startDate:start,endDate:end,quantity:1},transport:{startDate:start,endDate:end,quantity:1,withDriver:false},wisata:{startDate:visit,quantity:1}};
+              const results=await Promise.all(kinds.map(k=>clients[k].offers(queries[k])));
+              const selected=results.map((r,i)=>{const o=r.offers.find(x=>x.available&&x.remaining>0&&(kinds[i]!=='hotel'||x.attributes.hotelId));assert.ok(o,kinds[i]+' offer missing');return {...o,quantity:1,generatedAt:r.generatedAt}});
+              const [h,t,w]=selected;
+              const items=[{type:'hotel',hotelId:h.attributes.hotelId,roomId:h.resourceId,checkIn:start,checkOut:end,guests:1},{type:'transport',vehicleId:t.resourceId,startDate:start,endDate:end,withDriver:false},{type:'wisata',destinationId:Number(w.resourceId),visitDate:visit,quantity:1,tier:'base'}];
+              const offers=selected.map(o=>({...o}));
+              if(rejectThird)offers[2].offerId='invalid-synthetic-offer';
+              const request={customer:{name:'Synthetic local QA',phone:'0800000000',email:'qa@example.test'},consent:true,source:{kind:'cart'},items:items.map((item,i)=>({item,expectedTotal:offers[i].totalPrice}))};
+              const created=await journal.reserveCheckout(crypto.randomUUID(),token,request,offers);
+              return {id:created.checkout.orderId,selected,queries};
+            }
+            const e8=await prepare(34,true),mark=trace.length;
+            const r8=await saga.hold(e8.id,token);
+            assert.equal(r8.status,'COMPENSATED',r8.reason);
+            const posts8=trace.slice(mark).filter(x=>x.method==='POST');
+            assert.deepEqual(posts8.map(x=>[x.kind,x.path.split('/').at(-1)]),[['hotel','holds'],['transport','holds'],['wisata','holds'],['transport','release'],['hotel','release']]);
+            const ops8=(await journal.readJournal(e8.id,token)).operations;
+            for(const op of ops8.filter(o=>o.operation==='HOLD'&&o.state==='SUCCEEDED')){
+              const snapshot=await clients[op.provider].getHold(op.holdId);
+              assert.equal(snapshot.reservationState,'cancelled');
+              const prior=e8.selected[kinds.indexOf(op.provider)];
+              const refreshed=await clients[op.provider].offers(e8.queries[op.provider]);
+              assert.equal(refreshed.offers.find(o=>o.resourceId===prior.resourceId)?.remaining,prior.remaining);
+            }
+            assert.equal(ops8.filter(o=>o.operation==='RELEASE'&&o.state==='SUCCEEDED').length,2);
+            console.log('PASS E8 LOCAL: real third provider rejects, reverse RELEASE, GET cancelled, stock restored');
+            const e9=await prepare(40),mark9=trace.length;
+            assert.equal((await saga.hold(e9.id,token)).status,'AWAITING_CONFIRMATION');
+            fault='transport';
+            const r9=await saga.confirm(e9.id,token);
+            assert.equal(r9.status,'UNKNOWN',r9.reason);assert.equal(lost,true);
+            const fence=await db.prepare('SELECT fence FROM jt_order_locks WHERE order_id=?').bind(e9.id).first();
+            offset=lease+1000;
+            const recovered=await saga.reconcile(e9.id,token,fence.fence,true);
+            assert.equal(recovered.status,'PARTIAL',recovered.reason);
+            const ops9=(await journal.readJournal(e9.id,token)).operations;
+            assert.equal(ops9.filter(o=>o.operation==='CONFIRM'&&o.state==='SUCCEEDED').length,2);
+            const posts9=trace.slice(mark9).filter(x=>x.method==='POST');
+            assert.deepEqual(posts9.map(x=>[x.kind,x.path.split('/').at(-1)]),[['hotel','holds'],['transport','holds'],['wisata','holds'],['hotel','confirm'],['transport','confirm']]);
+            const third=ops9.find(o=>o.provider==='wisata'&&o.operation==='HOLD');
+            assert.equal((await clients.wisata.getHold(third.holdId)).reservationState,'awaiting_payment');
+            console.log('PASS E9 LOCAL: actual second confirm succeeds, response loss injected, UNKNOWN then GET-only PARTIAL; third untouched, no retry or compensation');
+          } finally {await mf.dispose();}
+          JS
+          node --experimental-strip-types actual-provider-saga.mjs | tee "$ROOT/saga-local-evidence.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actual-local-provider-evidence
+          path: |
+            saga-local-evidence.txt
+            transport-contract-local.txt
+          if-no-files-found: ignore
