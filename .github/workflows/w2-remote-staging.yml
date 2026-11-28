@@ -1,0 +1,157 @@
+name: W2 remote Turso staging acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wisata-w2-isolated-staging
+  cancel-in-progress: false
+jobs:
+  w2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: interop-staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Verify real remote transaction behavior on explicitly approved staging only
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_STAGING_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_STAGING_AUTH_TOKEN }}
+          STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
+          PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
+          TURSO_TRANSPORT: http
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, sys, uuid, time, json, subprocess, tempfile, concurrent.futures
+          import urllib.request, urllib.error, urllib.parse
+          from datetime import date, timedelta
+          from pathlib import Path
+          from secrets import token_hex
+
+          url = urllib.parse.urlsplit(os.environ['TURSO_DATABASE_URL'])
+          host = (url.hostname or '').lower()
+          assert url.scheme in ('libsql','https') and host.endswith('.turso.io')
+          assert host.startswith('jogjawisata-interop-staging-'), 'Dedicated staging database name required'
+          assert host == os.environ['STAGING_HOST'].strip().lower(), 'Staging hostname not approved'
+          production = os.environ['PRODUCTION_HOST'].strip().lower()
+          assert production and production != host, 'Production host missing or matches staging'
+          assert os.environ['TURSO_AUTH_TOKEN'], 'Staging token missing'
+          tag = uuid.uuid4().hex
+          a, b = token_hex(32), token_hex(32)
+          os.environ.update(PARTNER_KEYS=f'hotel:{a},transport:{b}', INTEROP_OFFER_SIGNING_KEY=token_hex(32), SECRET_KEY=token_hex(32))
+          env = dict(os.environ)
+          day = (date.today() + timedelta(days=45)).isoformat()
+          processes = {}
+          prefix = '/api/v1/interop'
+
+          def start(port):
+              p = subprocess.Popen([sys.executable, '-c', f'import app; app.app.run(host="127.0.0.1",port={port},debug=False,use_reloader=False)'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              processes[port] = p
+              for _ in range(90):
+                  try:
+                      status, _ = request(port, '/api/v1/health', None)
+                      if status == 200: return
+                  except OSError: pass
+                  if p.poll() is not None: break
+                  time.sleep(1)
+              raise AssertionError('Remote-backed fixture instance did not start')
+
+          def stop(port):
+              p = processes.pop(port)
+              p.terminate()
+              try: p.wait(timeout=10)
+              except subprocess.TimeoutExpired: p.kill(); p.wait()
+
+          def request(port, path, token=a, body=None, key=None):
+              headers = {'Accept':'application/json'}
+              if token: headers['Authorization']='Bearer '+token
+              if key: headers['Idempotency-Key']=key
+              if body is not None: headers['Content-Type']='application/json'
+              req = urllib.request.Request(f'http://127.0.0.1:{port}'+path, headers=headers, data=json.dumps(body).encode() if body is not None else None)
+              try:
+                  with urllib.request.urlopen(req,timeout=35) as r: return r.status,json.load(r)
+              except urllib.error.HTTPError as e: return e.code,json.load(e)
+
+          def query(sql, params=(), commit=False):
+              c=db_turso.connect()
+              try:
+                  cur=c.execute(sql,params)
+                  result=cur.fetchall() if sql.lstrip().upper().startswith('SELECT') else None
+                  if commit: c.commit()
+                  return result
+              finally: c.close()
+
+          hold_ids=[]
+          with tempfile.TemporaryDirectory() as directory:
+              fallback=Path(directory)/'forbidden-fallback.sqlite'
+              env['DB_PATH']=str(fallback)
+              os.environ['DB_PATH']=str(fallback)
+              try:
+                  start(8781)
+                  start(8782)
+                  import db_turso
+                  assert db_turso.is_durable()
+                  for port in processes:
+                      s,c=request(port,prefix+'/capabilities')
+                      assert s==200 and c['durableStorage'] is True and c['contract']=='0.2.0'
+                  name='W2 synthetic '+tag
+                  query('INSERT INTO destinations(region,name,description,price_label,price,price_max,price_weekend,daily_quota) VALUES (?,?,?,?,?,?,?,?)',('kabupaten-sleman',name,'Isolated W2 fixture','simulated',10000,10000,10000,1),True)
+                  resource=str(query('SELECT id FROM destinations WHERE name=?',(name,))[0][0])
+                  path=prefix+'/offers?'+urllib.parse.urlencode({'startDate':day,'endDate':day,'limit':100,'resourceId':resource})
+                  def offer(port):
+                      s,r=request(port,path)
+                      assert s==200
+                      return next((v for v in r['offers'] if v['resourceId']==resource),None)
+                  o1,o2=offer(8781),offer(8782)
+                  assert o1 and o2 and o1['remaining']==o2['remaining']==1
+                  def payload(o): return {'offerId':o['offerId'],'externalRef':'W2-'+uuid.uuid4().hex,'quantity':1,'consent':True,'customer':{'name':'W2 synthetic','email':'w2@example.test','phone':'0000000000'}}
+                  bodies=[payload(o1),payload(o2)]
+                  keys=[uuid.uuid4().hex,uuid.uuid4().hex]
+                  def hold(i): return request(8781+i,prefix+'/holds',a,bodies[i],keys[i])
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                      results=list(pool.map(hold,[0,1]))
+                  hold_ids.extend(r['holdId'] for s,r in results if s==201)
+                  assert sorted(s for s,_ in results)==[201,409], 'Last-unit HOLD race did not yield exactly one winner'
+                  winner=next(i for i,(s,_) in enumerate(results) if s==201)
+                  assert results[1-winner][1]['code']=='NOT_AVAILABLE'
+                  hid=results[winner][1]['holdId']
+                  hpath=prefix+'/holds/'+hid
+                  print('PASS remote simultaneous last-unit HOLD: one winner, one 409')
+                  stop(8781); start(8781)
+                  s,r=request(8781,hpath)
+                  assert s==200 and r['holdId']==hid
+                  s,r=request(8782,prefix+'/holds',a,bodies[winner],keys[winner])
+                  assert s==200 and r['holdId']==hid
+                  assert request(8782,hpath,b)[0]==404
+                  changed=dict(bodies[winner],notes='different')
+                  assert request(8782,prefix+'/holds',a,changed,keys[winner])[0]==409
+                  assert offer(8781) is None
+                  print('PASS restart, cross-process GET, replay, conflict and partner isolation')
+                  s,r=request(8782,hpath+'/release',a,{},uuid.uuid4().hex)
+                  assert s==200 and r['reservationState']=='cancelled'
+                  assert offer(8781)['remaining']==1
+                  c=db_turso.connect()
+                  try:
+                      c.execute('BEGIN IMMEDIATE')
+                      c.execute('UPDATE destinations SET daily_quota=99 WHERE id=?',(resource,))
+                      c.rollback()
+                  finally: c.close()
+                  assert int(query('SELECT daily_quota FROM destinations WHERE id=?',(resource,))[0][0])==1
+                  print('PASS release restores quota and independent remote read proves rollback')
+                  invalid=dict(env,TURSO_AUTH_TOKEN='invalid-fixture-token')
+                  probe=subprocess.run([sys.executable,'-c','import db_turso; c=db_turso.connect(); c.execute("SELECT 1")'],env=invalid,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=35)
+                  assert probe.returncode != 0 and not fallback.exists()
+                  print('PASS invalid remote credential fails closed; no SQLite fallback')
+              finally:
+                  for hid in hold_ids:
+                      if processes:
+                          try: request(next(iter(processes)),prefix+'/holds/'+hid+'/release',a,{},uuid.uuid4().hex)
+                          except Exception: pass
+                  for port in list(processes): stop(port)
+          print('PASS W2 remote Turso staging acceptance; synthetic records retained in isolated database')
+          PY
