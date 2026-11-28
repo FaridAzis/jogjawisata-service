@@ -99,10 +99,10 @@ jobs:
                   for port in processes:
                       s,c=request(port,prefix+'/capabilities')
                       assert s==200 and c['durableStorage'] is True and c['contract']=='0.2.0'
-                  name='W2 synthetic '+tag
+                  name='000 W2 synthetic '+tag
                   query('INSERT INTO destinations(region,name,description,price_label,price,price_max,price_weekend,daily_quota) VALUES (?,?,?,?,?,?,?,?)',('kabupaten-sleman',name,'Isolated W2 fixture','simulated',10000,10000,10000,1),True)
                   resource=str(query('SELECT id FROM destinations WHERE name=?',(name,))[0][0])
-                  path=prefix+'/offers?'+urllib.parse.urlencode({'startDate':day,'endDate':day,'limit':100,'resourceId':resource})
+                  path=prefix+'/offers?'+urllib.parse.urlencode({'startDate':day,'endDate':day,'limit':100,'regionId':'diy:kabupaten-sleman'})
                   def offer(port):
                       s,r=request(port,path)
                       assert s==200
