@@ -1,0 +1,78 @@
+name: Final production verification of three academic simulation services
+on:
+  push:
+    branches: [ops/final-production-qa-20261128]
+    paths: ['.github/workflows/final-production-qa.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify 124 original image bytes on owned domain
+        run: |
+          python3 - <<'PY'
+          import pathlib, urllib.request, concurrent.futures, hashlib
+          root=pathlib.Path('public/static/img')
+          files=list(root.glob('*.jpg'))
+          assert len(files)==124
+          def verify(p):
+              with urllib.request.urlopen('https://jogjawisata-service.vercel.app/static/img/'+p.name,timeout=20) as r:
+                  assert r.status==200 and r.geturl().startswith('https://jogjawisata-service.vercel.app/') and r.headers.get_content_type()=='image/jpeg',p.name
+                  assert hashlib.sha256(r.read()).digest()==hashlib.sha256(p.read_bytes()).digest(),p.name
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              list(pool.map(verify,files))
+          print('PASS all 124 owned production images byte-identical')
+          PY
+      - name: Verify live services and a single clearly labelled academic simulation checkout
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          const H='https://jogjastay-hotel-service.jogjawisata.workers.dev/api/v1',T='https://jogjatrans-service.jogjawisata.workers.dev/api/v1',W='https://jogjawisata-service.vercel.app/api/v1';
+          async function call(base,path,{method='GET',body,headers={}}={}){
+            const r=await fetch(base+path,{method,redirect:'error',signal:AbortSignal.timeout(25000),headers:{Accept:'application/json',...(body?{'Content-Type':'application/json'}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
+            const x=await r.json();if(!r.ok)throw Error(method+' '+path.split('?')[0]+' HTTP '+r.status+' '+(x.code??x.error??''));
+            return x;
+          }
+          for(const base of [H,T,W])await call(base,'/health');
+          const cap=await call(H,'/interop/rental/capabilities'),wis=await call(H,'/interop/wisata/capabilities');
+          assert.equal(cap.paymentAvailable,true);assert.equal(wis.bookingAvailable,true);assert.equal((await call(W,'/readiness')).durableStorage,true);
+          const day=n=>new Date(Date.now()+n*86400000).toISOString().slice(0,10),start=day(90),end=day(92);
+          const params='?checkIn='+start+'&checkOut='+end;
+          const rooms=await call(H,'/rooms'+params);
+          const room=rooms.filter(x=>x.unitsAvailable>0&&x.capacity>=1&&Number.isSafeInteger(x.totalPrice)&&x.totalPrice>0).sort((a,b)=>a.totalPrice-b.totalPrice)[0];
+          assert.ok(room,'No suitable QA room');
+          const offers=await call(H,'/interop/rental/offers'+params+'&type=motor');
+          const v=offers.vehicles.filter(x=>x.unitsAvailable>0&&x.totalPrice>0&&x.offerId).sort((a,b)=>a.totalPrice-b.totalPrice)[0];
+          assert.ok(v,'No suitable QA rental');
+          const rec=await call(H,'/hotels/'+encodeURIComponent(room.hotelId)+'/recommendations');
+          let ticket;
+          for(const d of rec.destinations??[]){
+            try{const q=await call(H,'/wisata/destinations/'+d.wisataId+'/availability?date='+start+'&qty=1');if(q.available&&q.total>0){ticket={destinationId:String(d.wisataId),visitDate:start,qty:1,expectedTotalPrice:q.total,consent:true};break}}catch{}
+          }
+          assert.ok(ticket,'No suitable QA ticket');
+          const id=crypto.randomUUID(),email='qa-combined-'+id+'@example.invalid',headers={'X-Booking-Email':encodeURIComponent(email)};
+          const payload={hotel:{hotelId:room.hotelId,roomId:room.roomId,guestName:'QA SIMULASI INTEROPERABILITAS',guestEmail:email,guestPhone:'0000000000',guests:1,checkIn:start,checkOut:end,paymentMethod:'transfer'},rental:{offerId:v.offerId,expectedTotalPrice:v.totalPrice,consent:true}};
+          const first=await call(H,'/interop/rental/checkout',{method:'POST',headers:{'Idempotency-Key':id},body:payload});
+          const booking=first.bookingId,base='/hotel-bookings/'+encodeURIComponent(booking);
+          console.log('Academic QA booking:',booking,'dates:',start,end,'(synthetic contact, simulated amounts only)');
+          assert.equal(first.totalPrice,room.totalPrice);assert.equal(first.rentalInterop.state,'RESERVED');assert.equal(first.rentalInterop.voucher.totalPrice,v.totalPrice);
+          const retry=await call(H,'/interop/rental/checkout',{method:'POST',headers:{'Idempotency-Key':id},body:payload});assert.equal(retry.bookingId,booking);assert.equal(retry.rentalInterop.voucher.bookingId,first.rentalInterop.voucher.bookingId);
+          const post=(suffix,body)=>call(H,base+suffix,{method:'POST',headers,body});
+          const wt=await post('/wisata-checkout',ticket);
+          assert.equal(wt.state,'PAID');assert.equal(wt.voucher.paymentState,'paid');assert.equal(wt.voucher.totalPrice,ticket.expectedTotalPrice);
+          const rt=await post('/rental-pay',{method:'simulated',consent:true,expectedTotalPrice:v.totalPrice});
+          assert.equal(rt.state,'RESERVED');assert.equal(rt.voucher.paymentState,'paid');assert.equal(rt.voucher.totalPrice,v.totalPrice);
+          const ht=await post('/pay',{method:'transfer'});
+          assert.equal(ht.payment.status,'paid');assert.equal(ht.payment.paidAmount,room.totalPrice);
+          const check=await call(H,base,{headers}),ticketState=await call(H,base+'/wisata-checkout',{headers});
+          assert.equal(check.payment.status,'paid');assert.equal(check.rentalInterop.voucher.paymentState,'paid');assert.equal(ticketState.checkout.state,'PAID');
+          const wr=await post('/wisata-checkout',ticket),rr=await post('/rental-pay',{method:'simulated',consent:true,expectedTotalPrice:v.totalPrice});
+          assert.equal(wr.voucher.code,wt.voucher.code);assert.equal(rr.voucher.bookingId,rt.voucher.bookingId);
+          console.log(JSON.stringify({result:'PASS LIVE THREE SERVICE SIMULATED PAYMENT',booking,room:room.totalPrice,rental:v.totalPrice,ticket:ticket.expectedTotalPrice,total:room.totalPrice+v.totalPrice+ticket.expectedTotalPrice,allPaid:true,duplicatePrevented:true}));
+          console.log('One labelled QA reservation retained for academic audit. No actual funds moved. Do not automatically repeat this production test.');
+          JS
