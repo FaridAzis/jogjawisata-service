@@ -4882,7 +4882,7 @@
             });
             if (!body.name || !body.region) { toast('Nama dan region wajib diisi', 'error'); return; }
             try {
-                const headers = { 'X-Admin-Token': 'admin123' };
+                const headers = {};
                 if (id) await api(`/destinations/${id}`, { method: 'PUT', body: JSON.stringify(body), headers: { ...headers } });
                 else await api('/destinations', { method: 'POST', body: JSON.stringify(body), headers: { ...headers } });
                 closeModal(); toast('Berhasil disimpan ✓', 'success'); viewAdmin();
@@ -4901,7 +4901,7 @@
 
         window.confirmDelete = async function (id) {
             try {
-                await api(`/destinations/${id}`, { method: 'DELETE', headers: { 'X-Admin-Token': 'admin123' } });
+                await api(`/destinations/${id}`, { method: 'DELETE' });
                 closeModal(); toast('Wisata berhasil dihapus', 'success'); viewAdmin();
             } catch (ex) { toast(ex.message, 'error'); }
         };

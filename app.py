@@ -12,11 +12,11 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 # ── Konfigurasi ────────────────────────────────────────────────────────────────
 IS_VERCEL = bool(os.environ.get('VERCEL'))
-ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', 'admin123')
+ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '' if IS_VERCEL else 'admin123')
 DB = os.getenv('DB_PATH', '/tmp/wisata.db' if IS_VERCEL else 'wisata.db')
 SECRET_KEY = os.getenv('SECRET_KEY', '')
 ADMIN_EMAIL = os.getenv('ADMIN_EMAIL', 'admin@wisatajogja.id')
-ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'Admin12345')
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '' if IS_VERCEL else 'Admin12345')
 PAYMENT_WINDOW_MIN = 15  # Menit kedaluwarsa pembayaran simulasi
 WEEKEND_SURCHARGE = int(os.getenv('WEEKEND_SURCHARGE', '5000'))  # 0 = nonaktif
 
@@ -126,7 +126,7 @@ def init():
             c.executemany('INSERT INTO destinations(id,region,name,description,price_label,price,price_max,price_weekend,photos) VALUES(?,?,?,?,?,?,?,?,?)',
                 [(x['id'], x['region'], x['name'], x['description'], x['price_label'], x['price'], x['price_max'], x['price_weekend'], json.dumps(x['photos'])) for x in d['destinations']])
         # Admin otomatis
-        if not c.execute('SELECT 1 FROM users WHERE email=?', (ADMIN_EMAIL,)).fetchone():
+        if ADMIN_PASSWORD and (not IS_VERCEL or (len(ADMIN_PASSWORD) >= 24 and ADMIN_PASSWORD != 'Admin12345')) and not c.execute('SELECT 1 FROM users WHERE email=?', (ADMIN_EMAIL,)).fetchone():
             c.execute("INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
                 ('Admin', ADMIN_EMAIL, generate_password_hash(ADMIN_PASSWORD), 'admin', datetime.now().isoformat(timespec='seconds')))
         c.commit()
@@ -177,7 +177,7 @@ def handle_http_exception(e):
 
 @app.errorhandler(Exception)
 def handle_exception(e):
-    app.logger.error(f"Unhandled exception: {e}")
+    app.logger.error("Unhandled exception type: %s", type(e).__name__)
     return jsonify(error="Terjadi kesalahan pada server", code="INTERNAL_ERROR"), 500
 
 @app.before_request
@@ -691,7 +691,11 @@ def create_booking():
     email = (b.get('email') or u['email']).strip().lower()
     if not (name and '@' in email): return err('Nama dan email valid wajib diisi')
     tier = 'plus' if b.get('tier') == 'plus' and d['price_max'] else 'base'
-    if sold(d['id'], visit.isoformat()) + qty > d['daily_quota']: return err('Kuota tanggal tersebut tidak mencukupi', 409)
+    conn = db()
+    conn.execute('BEGIN IMMEDIATE')
+    if sold(d['id'], visit.isoformat()) + qty > d['daily_quota']:
+        conn.rollback()
+        return err('Kuota tanggal tersebut tidak mencukupi', 409)
     up = unit_price(d, visit, tier); now = now_iso(); code = new_code()
     expires_at = (datetime.now() + timedelta(minutes=PAYMENT_WINDOW_MIN)).isoformat(timespec='seconds')
     db().execute('INSERT INTO bookings(code,destination_id,visit_date,qty,tier,unit_price,total,name,email,phone,status,refund_amount,refund_reason,created_at,updated_at,user_id,expires_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -717,7 +721,9 @@ def list_bookings():
         sql, args = 'SELECT * FROM bookings WHERE user_id=?', [u['id']]
         if code_q: sql += ' AND code=?'; args.append(code_q)
         return jsonify([booking(r) for r in db().execute(sql + ' ORDER BY created_at DESC', args)])
-    # Legacy: cari via email+kode tanpa login
+    # Production must never expose customer records through unauthenticated legacy lookup.
+    if IS_VERCEL: return err('Login diperlukan', 401)
+    # Legacy local compatibility only
     if email_q or code_q:
         sql, args = 'SELECT * FROM bookings WHERE 1=1', []
         if email_q: sql += ' AND email=?'; args.append(email_q)
@@ -728,7 +734,10 @@ def list_bookings():
 @api_bp.get('/bookings/<code>')
 def get_booking(code):
     expire_stale()
-    r = one(code); return jsonify(booking(r)) if r else err('Booking tidak ditemukan', 404)
+    r = one(code)
+    if not r: return err('Booking tidak ditemukan', 404)
+    if IS_VERCEL and not can_modify_booking(r): return err('Akses ditolak', 403)
+    return jsonify(booking(r))
 
 def can_modify_booking(r):
     """Cek apakah user boleh modify booking ini."""
@@ -745,9 +754,12 @@ def settle_pending(r, code, method):
         db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=?", (now_iso(), code))
         db().commit()
         return None, err('Waktu pembayaran habis', 410)
-    db().execute("UPDATE bookings SET status='PAID', paid_at=?, payment_method=?, updated_at=? WHERE code=?",
-        (now_iso(), method, now_iso(), code))
+    now = now_iso()
+    cur = db().execute("UPDATE bookings SET status='PAID', paid_at=?, payment_method=?, updated_at=? WHERE code=? AND status='PENDING' AND expires_at > ?",
+        (now, method, now, code, now))
     db().commit()
+    if cur.rowcount != 1:
+        return None, err('Status pesanan berubah; muat ulang pesanan.', 409)
     import mailer
     b_resp = booking(db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone())
     try:
@@ -1340,7 +1352,11 @@ def index():
 
 @app.get('/static/<path:filename>')
 def static_files(filename):
-    return send_from_directory(os.path.join(PUBLIC_DIR, 'static'), filename)
+    static_dir = os.path.join(PUBLIC_DIR, 'static')
+    if IS_VERCEL and re.fullmatch(r'img/\d+-\d+\.jpg', filename) and not os.path.isfile(os.path.join(static_dir, filename)):
+        from flask import redirect
+        return redirect('https://raw.githubusercontent.com/ANDI-BACHDAR-DD/Jogja_wista/8d53f74743c2c714a36c788f28f72edbe7ae46ac/public/static/' + filename, code=302)
+    return send_from_directory(static_dir, filename)
 
 from flask_cors import CORS
 CORS(app, resources={r"/api/*": {
@@ -1356,9 +1372,35 @@ interop.attach(api_bp, dict(db=db, current_partner=current_partner, check_partne
     unit_price=unit_price, sold=sold, expire_stale=expire_stale, now_iso=now_iso, new_code=new_code,
     parse_visit=parse_visit, db_path=lambda: DB))
 
+@api_bp.get('/readiness')
+def readiness():
+    durable = db_turso.is_durable()
+    configured = bool(parse_partner_keys().get('hotel')) and len(os.getenv('INTEROP_OFFER_SIGNING_KEY', '')) >= 32
+    ready = bool(durable and configured)
+    return jsonify(service='wisata', contract='0.2.0', durableStorage=durable,
+                   hotelPartnerConfigured=configured, ready=ready, simulation=True), 200 if ready else 503
+
+@app.before_request
+def production_safety():
+    if not IS_VERCEL:
+        return None
+    path = request.path
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and path.startswith('/api/'):
+        if not db_turso.is_durable():
+            return err('Database persisten belum siap', 503)
+        # Old partner writes bypass the Contract 0.2 hold/confirm protocol.
+        if re.match(r'^/api(?:/v1)?/partner/bookings(?:/|$)', path):
+            return err('Gunakan API interop Contract 0.2 untuk transaksi partner', 503)
+        # Rescheduling requires a separate cross-provider quota reservation; keep it closed in this release.
+        if request.method == 'PUT' and re.fullmatch(r'/api(?:/v1)?/bookings/[^/]+', path):
+            return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
+    return None
+
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 
+if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
+    raise RuntimeError('Persistent database and secure session key required on Vercel')
 init()
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5000)), debug=not IS_VERCEL)
