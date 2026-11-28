@@ -1,0 +1,52 @@
+name: Import verified original Wisata assets
+on:
+  push:
+    branches: [ops/import-original-assets-20261128]
+    paths: ['.github/workflows/import-assets.yml']
+permissions:
+  contents: read
+jobs:
+  import:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ANDI-BACHDAR-DD/Jogja_wista
+          ref: 8d53f74743c2c714a36c788f28f72edbe7ae46ac
+          path: upstream
+          persist-credentials: false
+      - name: Copy only original binary assets and verify exact Git hashes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess, hashlib
+          root=pathlib.Path('upstream')
+          assert subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()=='8d53f74743c2c714a36c788f28f72edbe7ae46ac'
+          entries=subprocess.check_output(['git','-C',str(root),'ls-tree','-r','-z','HEAD']).split(b'\0')
+          count=0; total=0
+          for item in entries:
+              if not item: continue
+              meta,path=item.split(b'\t',1)
+              mode,kind,sha=meta.decode().split()
+              name=path.decode()
+              if pathlib.Path(name).suffix.lower() not in {'.jpg','.jpeg','.png','.webp','.svg','.gif','.ico','.xlsx'}: continue
+              assert kind=='blob' and mode=='100644'
+              p=pathlib.Path(name)
+              assert not p.is_absolute() and '..' not in p.parts
+              data=(root/p).read_bytes()
+              assert hashlib.sha1(('blob '+str(len(data))+'\0').encode()+data).hexdigest()==sha
+              assert not p.exists() or p.read_bytes()==data
+              p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data)
+              subprocess.run(['git','add','-f','--',str(p)],check=True)
+              count+=1;total+=len(data)
+          assert count==249 and total==17493255,(count,total)
+          print('PASS 249 binary assets and original spreadsheet byte-identical.')
+          PY
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Import 249 verified original binary assets"
+          git push origin HEAD:refs/heads/ops/import-original-assets-20261128
