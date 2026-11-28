@@ -1354,12 +1354,34 @@ def swagger_ui():
 def index():
     return send_from_directory(PUBLIC_DIR, 'index.html')
 
+from functools import lru_cache
+
+@lru_cache(maxsize=1)
+def _owned_image_archive():
+    # Vercel direct deployment packs the exact owned images into content-addressed chunks.
+    from pathlib import Path
+    root = Path(BASE_DIR) / 'ops' / 'asset-parts'
+    parts = sorted(root.glob('part-*.bin'))
+    if len(parts) != 16:
+        raise RuntimeError('Owned image archive is incomplete')
+    data = b''.join(p.read_bytes() for p in parts)
+    if hashlib.sha256(data).hexdigest() != '4b4d9c66aab52e3edab8552bcccbd047234f434c8b76963d9fd7caf10b48ad87':
+        raise RuntimeError('Owned image archive digest mismatch')
+    return data
+
 @app.get('/static/<path:filename>')
 def static_files(filename):
     static_dir = os.path.join(PUBLIC_DIR, 'static')
     if IS_VERCEL and re.fullmatch(r'img/\d+-\d+\.jpg', filename) and not os.path.isfile(os.path.join(static_dir, filename)):
-        from flask import redirect
-        return redirect('https://raw.githubusercontent.com/ANDI-BACHDAR-DD/Jogja_wista/8d53f74743c2c714a36c788f28f72edbe7ae46ac/public/static/' + filename, code=302)
+        from flask import send_file
+        from io import BytesIO
+        from zipfile import ZipFile
+        try:
+            with ZipFile(BytesIO(_owned_image_archive())) as archive:
+                data = archive.read(filename.split('/')[-1])
+        except KeyError:
+            return '', 404
+        return send_file(BytesIO(data), mimetype='image/jpeg', max_age=86400, etag=hashlib.sha256(data).hexdigest())
     return send_from_directory(static_dir, filename)
 
 from flask_cors import CORS
