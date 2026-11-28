@@ -385,7 +385,7 @@ def login():
     email = (b.get('email') or '').strip().lower()
     password = b.get('password') or ''
     row = db().execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
-    if not row or not check_password_hash(row['password_hash'], password):
+    if not row or (IS_VERCEL and row['role'] == 'admin' and password == 'Admin12345') or not check_password_hash(row['password_hash'], password):
         record_fail(ip)
         return err('Email atau kata sandi salah', 401)
     u = dict(row)
@@ -1386,6 +1386,8 @@ def production_safety():
         return None
     path = request.path
     if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and path.startswith('/api/'):
+        if request.headers.get('X-Admin-Token') in ('admin123', 'admin', 'password'):
+            return err('Akses ditolak', 403)
         if not db_turso.is_durable():
             return err('Database persisten belum siap', 503)
         # Old partner writes bypass the Contract 0.2 hold/confirm protocol.
