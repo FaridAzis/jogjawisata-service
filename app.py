@@ -66,7 +66,11 @@ CREATE TABLE IF NOT EXISTS destinations(id INTEGER PRIMARY KEY AUTOINCREMENT, re
   price_label TEXT, price INTEGER, price_max INTEGER, price_weekend INTEGER, photos TEXT DEFAULT '[]', daily_quota INTEGER DEFAULT 500);
 CREATE TABLE IF NOT EXISTS bookings(code TEXT PRIMARY KEY, destination_id INTEGER, visit_date TEXT, qty INTEGER, tier TEXT,
   unit_price INTEGER, total INTEGER, name TEXT, email TEXT, phone TEXT, status TEXT DEFAULT 'PAID',
-  refund_amount INTEGER DEFAULT 0, refund_reason TEXT, created_at TEXT, updated_at TEXT);
+  refund_amount INTEGER DEFAULT 0, refund_reason TEXT, created_at TEXT, updated_at TEXT,
+  user_id INTEGER REFERENCES users(id), expires_at TEXT, paid_at TEXT, payment_method TEXT,
+  pending_visit_date TEXT, pending_unit_price INTEGER, due_amount INTEGER, source TEXT DEFAULT 'web',
+  payment_reference TEXT, confirm_key TEXT, confirm_fingerprint TEXT, external_ref TEXT,
+  idempotency_key TEXT, request_fingerprint TEXT, offer_id TEXT);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
   password_hash TEXT NOT NULL, role TEXT DEFAULT 'user', created_at TEXT);
 """

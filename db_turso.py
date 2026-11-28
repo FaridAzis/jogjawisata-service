@@ -45,7 +45,7 @@ def is_turso_configured() -> bool:
     """
     if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
         return False
-    return TURSO_DATABASE_URL.startswith(("libsql://", "https://", "wss://"))
+    return TURSO_DATABASE_URL.startswith(("libsql://", "https://", "wss://", "turso://"))
 
 
 def _transaction_url():
@@ -63,15 +63,10 @@ def _do_probe() -> bool:
     if not is_turso_configured():
         return False
     try:
-        import libsql_client  # type: ignore
-    except ImportError:
-        logger.warning("libsql_client tidak terinstall; Turso tidak aktif. "
-                       "Jalankan: pip install libsql-client")
-        return False
-    try:
         conn = connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE bookings SET status=status WHERE 0")
             result = conn.execute("SELECT 1 FROM bookings LIMIT 1")
             result.fetchall()
             conn.rollback()
@@ -252,11 +247,192 @@ class LibsqlConnection:
         self.close()
 
 
+# Serverless transport: SQL over HTTPS, with a single baton per transaction.
+import base64
+import json
+import urllib.request
+from urllib.parse import urlsplit
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def _http_origin(raw):
+    p = urlsplit(raw)
+    if p.scheme not in ('https', 'libsql', 'turso', 'wss') or not p.hostname or p.username or p.password or p.query or p.fragment or p.path not in ('', '/'):
+        raise RuntimeError('Invalid Turso database origin')
+    if p.port not in (None, 443):
+        raise RuntimeError('Invalid Turso database port')
+    return 'https://' + p.hostname.lower()
+
+def _wire_value(v):
+    if v is None:
+        return {'type': 'null'}
+    if isinstance(v, int):
+        return {'type': 'integer', 'value': str(int(v))}
+    if isinstance(v, float):
+        return {'type': 'float', 'value': v}
+    if isinstance(v, str):
+        return {'type': 'text', 'value': v}
+    if isinstance(v, bytes):
+        return {'type': 'blob', 'base64': base64.b64encode(v).decode('ascii')}
+    raise TypeError('Unsupported SQL argument')
+
+def _read_value(v):
+    t = v['type']
+    if t == 'null': return None
+    if t == 'integer': return int(v['value'])
+    if t == 'float': return float(v['value'])
+    if t == 'text': return v['value']
+    if t == 'blob': return base64.b64decode(v['base64'])
+    raise RuntimeError('Unexpected SQL value')
+
+class HttpConnection:
+    """Minimal DB-API wrapper for the documented Turso /v2/pipeline API.
+
+    No mutation retries or fallback after a transport error. A transaction's
+    returned baton is carried across every statement until COMMIT/ROLLBACK.
+    """
+    def __init__(self, url, token):
+        self.origin = _http_origin(url)
+        self._base = self.origin
+        self._token = token
+        self._baton = None
+        self._active = False
+        self._failed = False
+        self._opener = urllib.request.build_opener(_NoRedirect())
+
+    @staticmethod
+    def _stmt(sql, params=()):
+        return {'type':'execute','stmt':{'sql':sql,'args':[_wire_value(v) for v in params],'want_rows':True}}
+
+    def _pipeline(self, ops, closing=False):
+        if self._failed:
+            raise sqlite3.OperationalError('Previous Turso transport result is unknown')
+        payload = {'requests': ops + ([{'type':'close'}] if closing else [])}
+        if self._baton:
+            payload['baton'] = self._baton
+        req = urllib.request.Request(self._base + '/v2/pipeline', data=json.dumps(payload).encode(),
+              headers={'Authorization':'Bearer '+self._token,'Content-Type':'application/json','Accept':'application/json'}, method='POST')
+        try:
+            with self._opener.open(req, timeout=10) as response:
+                raw = response.read(8_000_001)
+                if len(raw) > 8_000_000: raise ValueError('Response too large')
+                result = json.loads(raw)
+            baton = result['baton']
+            if closing and baton is not None: raise ValueError('Stream did not close')
+            if not closing and not isinstance(baton, str): raise ValueError('Missing stream baton')
+            base = result.get('base_url')
+            if base:
+                dest = _http_origin(base)
+                if dest != self.origin and not (urlsplit(self.origin).hostname.endswith('.turso.io') and urlsplit(dest).hostname.endswith('.turso.io')):
+                    raise ValueError('Untrusted stream origin')
+                self._base = dest
+            self._baton = baton
+            rows = result['results']
+            if len(rows) != len(payload['requests']): raise ValueError('Incomplete pipeline response')
+        except Exception as exc:
+            self._failed = True
+            self._baton = None
+            self._active = False
+            raise sqlite3.OperationalError('Turso HTTPS request failed: '+type(exc).__name__) from None
+        if closing:
+            self._base = self.origin
+            self._active = False
+        # A statement error is not a transport error; caller must rollback.
+        for item in rows:
+            if item.get('type') != 'ok':
+                err = item.get('error') or {}
+                code = err.get('code', '')
+                if not isinstance(code, str) or not code.replace('_','').isalnum(): code = 'SQL_ERROR'
+                if 'CONSTRAINT' in code:
+                    raise sqlite3.IntegrityError('Turso SQL constraint: '+code)
+                raise sqlite3.OperationalError('Turso SQL error: '+code)
+        return [x['response'] for x in rows[:len(ops)]]
+
+    @staticmethod
+    def _cursor(response, kind):
+        r = response['result']
+        cols = [c['name'] for c in r['cols']]
+        rows = [[_read_value(v) for v in row] for row in r['rows']]
+        last = r.get('last_insert_rowid')
+        return LibsqlCursor(None, cols, rows, rowcount=int(r['affected_row_count']) if kind in ('INSERT','UPDATE','DELETE','REPLACE') else -1,
+                            lastrowid=int(last) if last is not None else None)
+
+    def _begin(self, sql='BEGIN IMMEDIATE'):
+        if self._active: raise sqlite3.OperationalError('Transaction already active')
+        try:
+            self._pipeline([self._stmt(sql)])
+            self._active = True
+        except Exception:
+            if self._baton and not self._failed:
+                try: self._pipeline([], closing=True)
+                except Exception: pass
+            raise
+
+    def execute(self, sql, params=()):
+        command = sql.strip().rstrip(';').upper()
+        if command in ('BEGIN', 'BEGIN TRANSACTION', 'BEGIN IMMEDIATE'):
+            self._begin(command)
+            return LibsqlCursor(None)
+        if command in ('COMMIT', 'END'):
+            self.commit(); return LibsqlCursor(None)
+        if command == 'ROLLBACK':
+            self.rollback(); return LibsqlCursor(None)
+        kind = command.split(None, 1)[0] if command else ''
+        if kind in ('INSERT','UPDATE','DELETE','REPLACE') and not self._active:
+            self._begin()
+        return self._cursor(self._pipeline([self._stmt(sql,params)], closing=not self._active)[0], kind)
+
+    def executemany(self, sql, seq_of_params):
+        ops = [self._stmt(sql,p) for p in seq_of_params]
+        if not ops: return LibsqlCursor(None, rowcount=0)
+        if not self._active: self._begin()
+        kind = sql.strip().split(None,1)[0].upper()
+        results = self._pipeline(ops)
+        return LibsqlCursor(None, rowcount=sum(max(self._cursor(r,kind).rowcount,0) for r in results))
+
+    def executescript(self, script):
+        self.commit()
+        pending = ''
+        statements = []
+        for c in script:
+            pending += c
+            if c == ';' and sqlite3.complete_statement(pending):
+                statements.append(self._stmt(pending.strip()))
+                pending = ''
+        if pending.strip(): statements.append(self._stmt(pending.strip()))
+        if not statements: return LibsqlCursor(None)
+        self._begin()
+        try:
+            self._pipeline(statements)
+            self.commit()
+        except Exception:
+            self.rollback()
+            raise
+        return LibsqlCursor(None)
+
+    def commit(self):
+        if self._failed: raise sqlite3.OperationalError('Unknown transaction outcome')
+        if self._active: self._pipeline([self._stmt('COMMIT')], closing=True)
+
+    def rollback(self):
+        if self._active and not self._failed: self._pipeline([self._stmt('ROLLBACK')], closing=True)
+
+    def close(self):
+        try: self.rollback()
+        finally:
+            self._token = ''
+            self._baton = None
+            self._active = False
+
 def connect(db_path: str = None):
     """Remote when configured, local only when no remote credentials supplied."""
     if TURSO_DATABASE_URL or TURSO_AUTH_TOKEN:
         if not is_turso_configured():
             raise RuntimeError("Incomplete or invalid Turso configuration")
+        if os.environ.get('VERCEL') or os.getenv('TURSO_TRANSPORT') == 'http':
+            return HttpConnection(TURSO_DATABASE_URL, TURSO_AUTH_TOKEN)
         import libsql_client
         return LibsqlConnection(libsql_client.create_client_sync(
             url=_transaction_url(), auth_token=TURSO_AUTH_TOKEN))
