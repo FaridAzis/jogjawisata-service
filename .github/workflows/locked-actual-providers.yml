@@ -17,13 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: 388c034daf0fffee23125a71f920db81f158dd1d
+          ref: 6bf6bef428275985e2daa65201b7eedbdf770520
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjatrans-service
-          ref: 683d93368672b7207f2e7e06d7247741c82615f4
+          ref: 32b7623469877214c1b770c92398e9f10e60eb1d
           path: transport
           persist-credentials: false
       - uses: actions/setup-node@v4

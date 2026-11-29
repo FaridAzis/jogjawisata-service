@@ -130,6 +130,52 @@ def run():
             assert booking_events.revisions(db)[peer]>0
             assert booking_events.sync_peer(db,peer)['received']==0
             assert db.execute('SELECT COUNT(*) FROM booking_event_inbox WHERE provider=?',(peer,)).fetchone()[0]>0
+    # Exercise a real staff stock change on the disposable Transport instance.
+    # Restore the original stock before other origin checkout scenarios.
+    import urllib.request
+    import json
+    origin='http://127.0.0.1:8782'
+    def staff_call(path,body=None,cookie=None):
+        headers={'Origin':origin,'Content-Type':'application/json'}
+        if cookie: headers['Cookie']=cookie
+        req=urllib.request.Request(origin+path,data=json.dumps(body).encode() if body is not None else None,headers=headers)
+        with urllib.request.build_opener(booking_events._NoRedirect()).open(req,timeout=10) as response:
+            return json.loads(response.read()),response.headers
+    password=os.environ['QA_EVENT_STAFF_PASSWORD']
+    assert password.startswith('local-event-fixture-')
+    _,headers=staff_call('/api/v1/staff/login',{'username':'admin','password':password})
+    cookie=headers['Set-Cookie'].split(';',1)[0]
+    inventory,_=staff_call('/api/v1/staff/inventory?startDate='+day+'&endDate='+day,cookie=cookie)
+    vehicle=next(v for v in inventory['vehicles'] if v['id']==offer['resourceId'])
+    assert vehicle['stock']<999
+    os.environ['CATALOG_EVENT_SYNC_ENABLED']='true'
+    with sqlite3.connect(wisata.DB) as db:
+        db.row_factory=sqlite3.Row
+        booking_before=booking_events.revisions(db)
+        for _ in range(100):
+            page=booking_events.sync_catalog_peer(db,'hotel')
+            assert page['status']=='ok'
+            if not page['hasMore']: break
+        else: raise AssertionError('Hotel catalogue exceeds bounded test pages')
+        assert booking_events.catalog_revisions(db)['hotel']>0
+        assert booking_events.sync_catalog_peer(db,'hotel')['received']==0
+        assert booking_events.catalog_revisions(db)['transport']==0
+        path='/api/v1/staff/inventory/'+vehicle['id']
+        try:
+            changed,_=staff_call(path,{'stock':vehicle['stock']+1},cookie)
+            assert changed['stock']==vehicle['stock']+1
+            synced=booking_events.sync_catalog_peer(db,'transport')
+            assert synced['status']=='ok' and synced['received']>0
+            assert booking_events.sync_catalog_peer(db,'transport')['received']==0
+            fresh=c.get(base+'/addon-offers?provider=transport',headers=auth).json
+            assert fresh['catalogRevision']==booking_events.catalog_revisions(db)['transport']
+            assert next(o for o in fresh['offers'] if o['resourceId']==vehicle['id'])['remaining']==vehicle['unitsAvailable']+1
+            assert booking_events.revisions(db)==booking_before
+        finally:
+            staff_call(path,{'stock':vehicle['stock']},cookie)
+        assert booking_events.sync_catalog_peer(db,'transport')['received']==1
+    assert_stock()
+    print('PASS actual Hotel catalogue and Transport staff stock invalidations -> Wisata scoped inbox and authoritative offers')
     feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event})
     assert feed.status_code==200 and any(e['status']=='PAID' and e['resourceId']==str(dest) for e in feed.json['events'])
     print('PASS actual Hotel and Transport HTTP event feeds -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
