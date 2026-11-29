@@ -48,9 +48,15 @@ def run():
     payload={'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
         'addons':[{'provider':'transport','offerId':offer['offerId'],'expectedTotalPrice':offer['totalPrice']}]}
     result=c.post(base+'/checkout',json=payload,headers=auth)
-    assert result.status_code==200 and result.json['status']=='CONFIRMED', 'Actual transport paid confirmation not verified'
+    # Only safe diagnostic states, never contact or token values.
+    data=result.json or {}
+    print('Actual checkout status:',result.status_code,data.get('status'),[(i.get('provider'),i.get('state'),i.get('paymentState'),i.get('errorCode')) for i in data.get('addons',[])])
+    assert result.status_code==200 and data.get('status')=='CONFIRMED', 'Actual transport paid confirmation not verified'
     item=result.json['addons'][0]
     assert item['paymentState']=='paid' and item['voucher']['code']
+    persisted=addons._call('transport','GET','/holds/'+item['holdId'])
+    assert persisted.get('payment')=={'method':'simulated','reference':result.json['order']['paymentReference'],'amount':offer['totalPrice']}
+    assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
     assert result.json['order']['allocatedTotal']==result.json['order']['totalPrice']
     after=c.get(base+'/addon-offers?provider=transport',headers=auth).json
     fresh=next((o for o in after['offers'] if o['resourceId']==offer['resourceId']),None)
