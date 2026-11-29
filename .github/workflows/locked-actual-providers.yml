@@ -17,13 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: 6bf6bef428275985e2daa65201b7eedbdf770520
+          ref: f7a995cf01551baeefb15ba0a94f9ea57a6b61fe
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjatrans-service
-          ref: 32b7623469877214c1b770c92398e9f10e60eb1d
+          ref: 3a085f63084cbf9ebaca7c90621e7c7c472cbaf4
           path: transport
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -79,7 +79,7 @@ jobs:
           sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
           npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/schema.sql
           npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/phase2-addon-journal.sql
-          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT,hotel:$QA_EVENT_HOTEL_TRANSPORT" --var "BOOKING_EVENT_SCOPE:local_fixture" --var "BOOKING_EVENT_HOTEL_TOKEN:$QA_EVENT_TRANS_HOTEL" --var "BOOKING_EVENT_WISATA_TOKEN:$QA_EVENT_TRANS_WISATA" --var "JOGJATRANS_STAFF_PASSWORD:$QA_EVENT_STAFF_PASSWORD" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
+          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT,hotel:$QA_EVENT_HOTEL_TRANSPORT" --var "BOOKING_EVENT_SCOPE:local_fixture" --var "CATALOG_EVENT_SYNC_ENABLED:true" --var "BOOKING_EVENT_HOTEL_TOKEN:$QA_EVENT_TRANS_HOTEL" --var "BOOKING_EVENT_WISATA_TOKEN:$QA_EVENT_TRANS_WISATA" --var "JOGJATRANS_STAFF_PASSWORD:$QA_EVENT_STAFF_PASSWORD" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
           PIDS+=($!)
           for port in 8781 8782; do
             READY=0
@@ -125,3 +125,4 @@ jobs:
           done
           node ops/verify_actual_transport_origin.mjs
           node "$ROOT/transport/tests/actual-event-consumer-smoke.mjs"
+          node ops/verify_actual_transport_catalog.mjs

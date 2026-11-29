@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import worker from '../../hotel/src/worker.mjs';
-import {syncPeerEvents} from '../../hotel/src/booking-events.mjs';
+import {syncPeerEvents,syncPeerCatalog} from '../../hotel/src/booking-events.mjs';
 const file=process.env.HOTEL_QA_DB;
 assert.ok(file?.startsWith('/tmp/')||file?.startsWith('/home/runner/'));
 assert.ok(process.env.QA_OTHER?.startsWith('local-saga-fixture-only-'));
@@ -101,7 +101,7 @@ try{
  const localFetch=async(url,options)=>{
   const u=new URL(url);
   assert.ok(Object.hasOwn(origins,u.origin));
-  assert.equal(u.pathname,'/api/v1/interop/booking-events');
+  assert.ok(['/api/v1/interop/booking-events','/api/v1/interop/catalog-events'].includes(u.pathname));
   assert.equal(options.redirect,'error');
   return fetch(origins[u.origin]+u.pathname+u.search,options);
  };
@@ -132,5 +132,26 @@ try{
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM booking_event_inbox WHERE scope=? AND provider=?').get('staging',peer).n,stored.length);
   console.log('PASS actual '+peer+' HTTP event feed -> Hotel durable inbox, scoped auth and cursor replay');
  }
+ const catalogEnv={...eventEnv,CATALOG_EVENT_SYNC_ENABLED:'true'};
+ const bookingCount=db.prepare('SELECT COUNT(*) n FROM booking_event_inbox').get().n;
+ for(const peer of ['transport','wisata']){
+  let cursor=0,received=0;
+  for(let page=0;page<100;page++){
+   const pulled=await syncPeerCatalog(catalogEnv,peer,localFetch);
+   assert.equal(pulled.status,'ok');assert.ok(pulled.nextCursor>=cursor);
+   received+=pulled.received;cursor=pulled.nextCursor;
+   if(!pulled.hasMore)break;
+   assert.ok(page<99,'Catalogue exceeds bounded test pages');
+  }
+  assert.ok(received>0);
+  const rows=db.prepare('SELECT payload FROM catalog_event_inbox WHERE scope=? AND provider=? ORDER BY sequence').all('staging',peer).map(r=>JSON.parse(r.payload));
+  assert.equal(rows.length,received);
+  assert.ok(rows.every(e=>e.eventId===peer+':catalog:'+e.sequence));
+  assert.ok(rows.some(e=>e.capacityChanged===true));
+  const replay=await syncPeerCatalog(catalogEnv,peer,localFetch);
+  assert.equal(replay.received,0);assert.equal(replay.nextCursor,cursor);
+  console.log('PASS actual '+peer+' catalogue -> Hotel isolated durable inbox');
+ }
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM booking_event_inbox').get().n,bookingCount);
  await stock(x,1);
 }finally{db.close();}
