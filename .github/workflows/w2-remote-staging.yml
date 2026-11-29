@@ -39,14 +39,28 @@ jobs:
           from pathlib import Path
           from secrets import token_hex
 
-          url = urllib.parse.urlsplit(os.environ['TURSO_DATABASE_URL'])
-          host = (url.hostname or '').lower()
-          assert url.scheme in ('libsql','https') and host.endswith('.turso.io')
-          assert host.startswith('jogjawisata-interop-staging-'), 'Dedicated staging database name required'
-          assert host == os.environ['STAGING_HOST'].strip().lower(), 'Staging hostname not approved'
+          approved = os.environ['STAGING_HOST'].strip().lower()
           production = os.environ['PRODUCTION_HOST'].strip().lower()
-          assert production and production != host, 'Production host missing or matches staging'
-          assert os.environ['TURSO_AUTH_TOKEN'], 'Staging token missing'
+          assert approved.startswith('jogjawisata-interop-staging-') and approved.endswith('.turso.io'), 'Approved staging hostname is missing or malformed'
+          assert production and production.endswith('.turso.io') and production != approved, 'Production host missing, malformed, or matches staging'
+          raw = os.environ['TURSO_DATABASE_URL'].strip()
+          assert raw, 'Staging URL secret missing'
+          # Accept equivalent formatting only; never replace a mismatched hostname.
+          if raw.startswith('TURSO_DATABASE_URL='):
+              raw = raw.split('=', 1)[1].strip()
+          if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+              raw = raw[1:-1].strip()
+          if raw.lower() == approved:
+              raw = 'libsql://' + approved
+          url = urllib.parse.urlsplit(raw)
+          host = (url.hostname or '').lower()
+          assert url.scheme in ('libsql','https'), 'Staging URL must have libsql or https scheme'
+          assert host.endswith('.turso.io'), 'Staging URL hostname must end in .turso.io'
+          assert host.startswith('jogjawisata-interop-staging-'), 'Dedicated staging database name required'
+          assert host == approved, 'Staging URL hostname does not match approved staging host'
+          assert not url.username and not url.password and url.port is None and url.path in ('','/') and not url.query and not url.fragment, 'Staging URL must be a bare database origin'
+          os.environ['TURSO_DATABASE_URL'] = 'libsql://' + host
+          assert os.environ['TURSO_AUTH_TOKEN'].strip(), 'Staging token missing'
           tag = uuid.uuid4().hex
           a, b = token_hex(32), token_hex(32)
           # Do not create the application's default development admin on remote staging.
