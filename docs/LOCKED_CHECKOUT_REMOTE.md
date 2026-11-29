@@ -1,0 +1,3 @@
+# Remote-storage candidate acceptance
+
+The staging-only workflow exercises the locked checkout against the existing isolated Turso database with synthetic accounts and provider response fixtures. It verifies atomic paid baskets, replay, partial refund accounting and persistence across independent interpreter processes. It checks the exact approved staging hostname against the known production hostname before accessing storage, uses environment-scoped credentials and forbids local SQLite fallback. It neither deploys nor calls live providers; fixture responses are not evidence of six-direction communication. No unrelated staging records are deleted. A successful run is remote database evidence only; HTTPS staging and real provider acceptance remain separate.
