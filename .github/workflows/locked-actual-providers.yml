@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: a6f37be6a3b13fe4062905d5765386a83f0fa039
+          ref: 388c034daf0fffee23125a71f920db81f158dd1d
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -84,3 +84,14 @@ jobs:
           done
           cd "$ROOT/wisata"
           DB_PATH="$STATE/wisata.sqlite" python -m ops.verify_actual_locked_providers
+          # Same disposable Wisata database; separate Hotel-origin fixture dates.
+          DB_PATH="$STATE/wisata.sqlite" PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          PIDS+=($!)
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8783/api/v1/health >/dev/null 2>&1; then READY=1; break; fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then cat "$STATE/wisata.log"; exit 1; fi
+          cd "$ROOT/hotel"
+          HOTEL_QA_DB="$STATE/hotel-origin.sqlite" node "$ROOT/wisata/ops/verify_actual_hotel_origin.mjs"
