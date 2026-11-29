@@ -40,7 +40,7 @@ def order(conn, code):
     return conn.execute('SELECT * FROM basket_orders WHERE booking_code=?',(code,)).fetchone()
 
 def items(conn,code):
-    return conn.execute('SELECT * FROM basket_items WHERE booking_code=? ORDER BY item_id',(code,)).fetchall()
+    return conn.execute('SELECT * FROM basket_items WHERE booking_code=? ORDER BY provider,item_id',(code,)).fetchall()
 
 def linked(conn,code):
     return bool(order(conn,code) or conn.execute('SELECT 1 FROM addon_orders WHERE booking_code=? LIMIT 1',(code,)).fetchone())
