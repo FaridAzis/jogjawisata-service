@@ -88,6 +88,43 @@ class TestBookingEventFeed(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
 
 
+    def test_concurrent_event_replay_rejects_conflict_without_partial_page(self):
+        import json
+        def event(seq, status='confirmed'):
+            return {'eventId':'hotel:'+str(seq),'sequence':seq,'provider':'hotel',
+                    'type':'booking.changed','resourceId':'R1','visitDate':'2027-01-01',
+                    'quantity':1,'status':status,'occurredAt':'2026-11-29T06:00:00.000Z'}
+
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging',
+                                   'BOOKING_EVENT_HOTEL_TOKEN':self.token}):
+            def conflicting_page(origin, token, after):
+                self.assertEqual(after,0)
+                # Simulate a competing sync committing the same sequences
+                # after this sync read its cursor but before its HTTP returned.
+                for seq in (1,2):
+                    self.conn.execute('INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?)',
+                        ('staging','hotel',seq,json.dumps(event(seq))))
+                self.conn.commit()
+                return {'events':[event(1),event(2,'cancelled'),event(3)],
+                        'nextCursor':3,'hasMore':False}
+            with patch.object(booking_events,'_read_page',side_effect=conflicting_page):
+                with self.assertRaisesRegex(ValueError,'Conflicting event replay'):
+                    booking_events.sync_peer(self.conn,'hotel')
+            self.assertEqual(booking_events.revisions(self.conn)['hotel'],2)
+            rows=self.conn.execute('SELECT payload FROM booking_event_inbox ORDER BY sequence').fetchall()
+            self.assertEqual([json.loads(r['payload']) for r in rows],[event(1),event(2)])
+
+            def identical_page(origin, token, after):
+                self.assertEqual(after,2)
+                self.conn.execute('INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?)',
+                    ('staging','hotel',3,json.dumps(event(3))))
+                self.conn.commit()
+                return {'events':[event(3),event(4)],'nextCursor':4,'hasMore':False}
+            with patch.object(booking_events,'_read_page',side_effect=identical_page):
+                result=booking_events.sync_peer(self.conn,'hotel')
+            self.assertEqual(result['nextCursor'],4)
+            self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM booking_event_inbox').fetchone()[0],4)
+
     def test_scheduler_has_separate_auth_and_revision_is_scope_isolated(self):
         secret='scheduler-local-only-test-key-123456789'
         event={'eventId':'transport:3','sequence':3,'provider':'transport','type':'booking.changed','resourceId':'V-1',
