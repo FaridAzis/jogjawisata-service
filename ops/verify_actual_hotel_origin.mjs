@@ -53,6 +53,10 @@ async function stock(x,delta){
  assert.equal(w.offers.find(v=>v.resourceId===x.dest.resourceId)?.remaining??0,x.dest.remaining-2*delta);
 }
 try{
+ const cap=await provider(wisata,'capabilities');
+ assert.equal(cap.durableStorage,true,'Workspace-backed local provider must advertise process-persistent storage');
+ assert.equal(cap.paymentSupported,true);
+ console.log('PASS local Wisata capability with workspace-backed SQLite; remote durability is tested separately');
  const x=await prepare(55);
  assert.equal((await call(x.base+'/origin-checkout',{method:'POST',body:x.payload,auth:false})).status,403);
  const result=await call(x.base+'/origin-checkout',{method:'POST',body:x.payload});

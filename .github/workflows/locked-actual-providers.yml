@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           ROOT="$PWD"
-          STATE=$(mktemp -d)
+          STATE=$(mktemp -d "$ROOT/.locked-local-state.XXXXXX")
           PIDS=()
           cleanup() {
             for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
@@ -85,7 +85,10 @@ jobs:
           cd "$ROOT/wisata"
           DB_PATH="$STATE/wisata.sqlite" python -m ops.verify_actual_locked_providers
           # Same disposable Wisata database; separate Hotel-origin fixture dates.
-          DB_PATH="$STATE/wisata.sqlite" PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          # Explicit local persistent-host mode: workspace file survives process restart;
+          # no claim of persistence across CI jobs or deployments.
+          test -z "${TURSO_DATABASE_URL:-}" && test -z "${TURSO_AUTH_TOKEN:-}" && test -z "${VERCEL:-}"
+          DB_PATH="$STATE/wisata.sqlite" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
           PIDS+=($!)
           READY=0
           for i in $(seq 1 90); do
