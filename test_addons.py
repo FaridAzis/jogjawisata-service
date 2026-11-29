@@ -188,6 +188,31 @@ class AddonCheckout(unittest.TestCase):
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/confirm')])
         self.assertEqual(self.status(code), 'PENDING')
 
+    def test_06a_release_requires_authoritative_terminal_proof(self):
+        from unittest import mock
+        self.fake.hold_fail['transport']=(409,'NOT_AVAILABLE')
+        original=self.fake.http
+        def forged(method,url,headers,body,timeout):
+            status,data=original(method,url,headers,body,timeout)
+            if method=='GET' and '/holds/' in url and data and data.get('reservationState')=='cancelled':
+                return status,{**data,'externalRef':'wrong-basket'}
+            return status,data
+        code=self.booking()
+        with mock.patch.object(addons,'_http',side_effect=forged):
+            out=self.checkout(code)
+        self.assertEqual(out.status_code,503)
+        self.assertEqual(out.json['status'],'UNKNOWN_BEFORE_PAYMENT')
+        hotel=next(x for x in out.json['addons'] if x['provider']=='hotel')
+        self.assertEqual(hotel['state'],'RELEASE_UNKNOWN')
+        self.assertEqual(self.status(code),'PENDING')
+        base=f'/api/v1/bookings/{code}'
+        self.assertEqual(C.post(base+'/cancel',headers=self.auth).status_code,409)
+        count=len(self.fake.calls)
+        proof=C.post(base+'/addons/reconcile',headers=self.auth)
+        self.assertEqual(proof.json['status'],'REVIEW_REQUIRED')
+        self.assertTrue(all(x[1]=='GET' for x in self.fake.calls[count:]))
+        self.assertEqual(C.post(base+'/cancel',headers=self.auth).status_code,200)
+
     def test_06b_expired_ticket_makes_no_provider_call(self):
         code = self.booking()
         con = sqlite3.connect(self.db_path)

@@ -193,19 +193,32 @@ def _prepare(conn,code,requests,method,customer,now):
         conn.rollback()
         raise
 
+def _terminal_unpaid(d,row,code,amount):
+    return (d.get('holdId')==row['hold_id'] and d.get('provider')==row['provider']
+            and d.get('externalRef')==_ref(code,row['item_id'])
+            and d.get('reservationState') in ('cancelled','expired')
+            and d.get('paymentState')=='unpaid'
+            and type(amount) is int and type(d.get('totalPrice')) is int
+            and d['totalPrice']==amount)
+
+
 def _release(conn,code,row,owner):
     if row['state']!='HELD':
         return
     item=row['item_id']
     _item_update(conn,code,item,owner,state='RELEASE_PENDING')
+    # A release reply or terminal error alone is not proof of stock compensation.
+    # Never repeat the mutation; even after a timeout, read the authoritative hold.
     try:
-        d=addons._call(row['provider'],'POST','/holds/'+row['hold_id']+'/release',key=_key('release',code,item))
-        if d.get('holdId')!=row['hold_id'] or d.get('reservationState') not in ('cancelled','expired'):
+        addons._call(row['provider'],'POST','/holds/'+row['hold_id']+'/release',key=_key('release',code,item))
+    except (addons.Rejected,addons.Unknown):
+        pass
+    try:
+        d=addons._call(row['provider'],'GET','/holds/'+row['hold_id'])
+        if not _terminal_unpaid(d,row,code,row['held_total']):
             raise addons.Unknown('release not verified')
-        _item_update(conn,code,item,owner,state='RELEASED')
-    except addons.Rejected as e:
-        _item_update(conn,code,item,owner,state='RELEASED' if e.code in ('HOLD_RELEASED','HOLD_EXPIRED') else 'RELEASE_UNKNOWN',error_code=e.code)
-    except addons.Unknown:
+        _item_update(conn,code,item,owner,state='RELEASED',payment_state='unpaid')
+    except (addons.Rejected,addons.Unknown):
         _item_update(conn,code,item,owner,state='RELEASE_UNKNOWN',error_code='OUTCOME_UNKNOWN')
 
 def _abort(conn,code,owner,now,held_order):
@@ -370,7 +383,7 @@ def reconcile(conn,code,now):
                 raise addons.Unknown('unverified hold identity')
             if paid and _paid_proof(d,item,row['payment_reference']):
                 _record_confirm(conn,code,item,d,owner)
-            elif d.get('reservationState') in ('cancelled','expired') and d.get('paymentState')=='unpaid':
+            elif _terminal_unpaid(d,item,code,item['expected_total'] if paid else item['held_total']):
                 _item_update(conn,code,iid,owner,state='CONFIRM_FAILED' if paid else 'RELEASED',payment_state='unpaid',error_code='HOLD_NOT_ACTIVE')
             else:
                 _item_update(conn,code,iid,owner,state='CONFIRM_UNKNOWN' if paid else 'HOLD_UNKNOWN',error_code='OUTCOME_UNKNOWN')
@@ -417,9 +430,7 @@ def refund_unfulfilled(conn,code,requested,now):
             return result(conn,code),'REFUND_NOT_ELIGIBLE'
         try:
             d=addons._call(item['provider'],'GET','/holds/'+item['hold_id'])
-            if (d.get('holdId')!=item['hold_id'] or d.get('provider')!=item['provider']
-                or d.get('externalRef')!=_ref(code,iid) or d.get('reservationState') not in ('cancelled','expired')
-                or d.get('paymentState')!='unpaid' or d.get('totalPrice')!=item['expected_total']):
+            if not _terminal_unpaid(d,item,code,item['expected_total']):
                 raise addons.Unknown('refund proof unavailable')
             checked.append((iid,item['expected_total'],d['reservationState']))
         except (addons.Unknown,addons.Rejected):

@@ -76,6 +76,52 @@ def run():
     assert replay.json['order']['paymentReference']==order['paymentReference']
     assert_stock()
     print('PASS actual three-service origin checkout, common payment reference, exact allocation, both vouchers, stock and replay')
+    # Contract 0.2 release cannot undo a confirmed paid reservation.
+    for peer,item in lines.items():
+        try:
+            addons._call(peer,'POST','/holds/'+item['holdId']+'/release',key='qa-release-'+token_hex(16))
+        except addons.Rejected as exc:
+            assert exc.status==409 and exc.code=='ALREADY_CONFIRMED', (peer,exc.status,exc.code)
+        else:
+            raise AssertionError(peer+' accepted release of a confirmed hold')
+        persisted=addons._call(peer,'GET','/holds/'+item['holdId'])
+        assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
+    for route,body in [('/cancel',{}),('/refund',{}),('/addons/refund',{'itemIds':[lines['hotel']['itemId']],'consent':True})]:
+        denied=c.post(base+route,json=body,headers=auth)
+        assert denied.status_code==409, (route,denied.status_code)
+    assert_stock()
+    unchanged=c.get(base+'/addons',headers=auth).json
+    assert unchanged['order']['refundedTotal']==0 and unchanged['addons']==result.json['addons']
+    print('PASS confirmed release and refund bypass rejected, no stock restoration or ledger changes')
+
+    # A distinct disposable booking with a deliberately stale expected price must
+    # compensate its actual unpaid hold, not charge or restore inventory twice.
+    other_day=(date.today()+timedelta(days=55)).isoformat()
+    for peer in ('hotel','transport'):
+        other=c.post('/api/v1/bookings',json={'destination_id':dest,'visit_date':other_day,'qty':1},headers=auth)
+        assert other.status_code==201
+        other_base='/api/v1/bookings/'+other.json['code']
+        available=c.get(other_base+'/addon-offers?provider='+peer,headers=auth).json
+        selected=available['offers'][0]
+        wrong={'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
+               'addons':[{'provider':peer,'offerId':selected['offerId'],'expectedTotalPrice':selected['totalPrice']+1}]}
+        aborted=c.post(other_base+'/checkout',json=wrong,headers=auth)
+        assert aborted.status_code==409 and aborted.json['status']=='REVIEW_REQUIRED', (peer,aborted.status_code,aborted.json.get('status'))
+        line=aborted.json['addons'][0]
+        assert line['state']=='RELEASED' and aborted.json['order']['paymentState']=='unpaid'
+        held=addons._call(peer,'GET','/holds/'+line['holdId'])
+        assert held['reservationState'] in ('cancelled','expired') and held['paymentState']=='unpaid'
+        def restored():
+            offers=c.get(other_base+'/addon-offers?provider='+peer,headers=auth).json['offers']
+            fresh=next(o for o in offers if o['resourceId']==selected['resourceId'])
+            assert fresh['remaining']==selected['remaining'], peer+' stock compensation must be exact'
+        restored()
+        retry=c.post(other_base+'/checkout',json=wrong,headers=auth)
+        assert retry.status_code==409 and retry.json['addons']==aborted.json['addons']
+        restored()
+        assert c.post(other_base+'/cancel',headers=auth).status_code==200
+    print('PASS actual unpaid hold compensation, authoritative read, no charge and replay preserves stock')
+
     with sqlite3.connect(wisata.DB) as db:
         db.row_factory=sqlite3.Row
         for peer in ('hotel','transport'):
