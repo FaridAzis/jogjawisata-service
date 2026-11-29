@@ -56,6 +56,8 @@ jobs:
           export QA_OTHER=local-saga-fixture-only-other-0123456789
           export QA_TRANS=local-saga-fixture-only-transport-0123456789
           export QA_EVENT=local-event-fixture-wisata-only-123456789
+          export QA_EVENT_HOTEL_TRANSPORT=local-event-fixture-hotel-to-transport-123456789
+          export QA_EVENT_HOTEL_WISATA=local-event-fixture-hotel-to-wisata-123456789
           SIGNING=local-saga-signing-fixture-only-0123456789
           cd "$ROOT/hotel"
           node --input-type=module <<'JS'
@@ -74,7 +76,7 @@ jobs:
           sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
           npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/schema.sql
           npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/phase2-addon-journal.sql
-          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
+          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT,hotel:$QA_EVENT_HOTEL_TRANSPORT" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
           PIDS+=($!)
           for port in 8781 8782; do
             READY=0
@@ -90,7 +92,7 @@ jobs:
           # Explicit local persistent-host mode: workspace file survives process restart;
           # no claim of persistence across CI jobs or deployments.
           test -z "${TURSO_DATABASE_URL:-}" && test -z "${TURSO_AUTH_TOKEN:-}" && test -z "${VERCEL:-}"
-          DB_PATH="$STATE/wisata.sqlite" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          DB_PATH="$STATE/wisata.sqlite" BOOKING_EVENT_FEED_KEYS="hotel:$QA_EVENT_HOTEL_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
           PIDS+=($!)
           READY=0
           for i in $(seq 1 90); do
