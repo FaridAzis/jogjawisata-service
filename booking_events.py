@@ -56,8 +56,11 @@ _CATALOG_TABLE = """CREATE TABLE IF NOT EXISTS catalog_event_outbox(
     occurred_at TEXT NOT NULL
 )"""
 
+_CATALOG_INBOX = _INBOX.replace('booking_event_inbox','catalog_event_inbox')
+
 def install_catalog(connection):
     connection.execute(_CATALOG_TABLE)
+    connection.execute(_CATALOG_INBOX)
     for operation,kind,row,price,capacity,condition in (
         ('INSERT','catalog.created','NEW','1','1',''),
         ('UPDATE','catalog.changed','NEW',
@@ -181,6 +184,20 @@ def register(blueprint, database, staff_authorized=lambda: False):
             return jsonify(code='UNAUTHORIZED',message='Scheduler credential required'),401
         return jsonify(peers=sync_all(database()))
 
+    @blueprint.post('/admin/catalog-events/sync')
+    def catalog_event_sync():
+        if not staff_authorized():
+            return jsonify(code='UNAUTHORIZED',message='Staff required'),401
+        return jsonify(peers=sync_catalog_all(database()))
+
+    @blueprint.post('/internal/catalog-events/sync')
+    def scheduled_catalog_sync():
+        secret=os.getenv('BOOKING_EVENT_SYNC_SECRET','')
+        header=request.headers.get('Authorization','')
+        if not 32<=len(secret)<=256 or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode()):
+            return jsonify(code='UNAUTHORIZED',message='Scheduler credential required'),401
+        return jsonify(peers=sync_catalog_all(database()))
+
     @blueprint.get('/admin/interop-monitor')
     def interop_monitor_view():
         if not staff_authorized():
@@ -188,6 +205,7 @@ def register(blueprint, database, staff_authorized=lambda: False):
         conn=database()
         data=interop_monitor.snapshot(conn)
         data['revisions']=revisions(conn)
+        data['catalogRevisions']=catalog_revisions(conn)
         data['incomingEvents']=[json.loads(r['payload']) for r in conn.execute('SELECT payload FROM booking_event_inbox WHERE scope=? ORDER BY received_at DESC,provider,sequence DESC LIMIT 50',(os.getenv('BOOKING_EVENT_SCOPE',''),)).fetchall()]
         data['outgoingEvents']=[{k:r[k] for k in ('sequence','event_type','resource_id','visit_date','quantity','status','previous_status','occurred_at')} for r in conn.execute('SELECT * FROM booking_event_outbox ORDER BY sequence DESC LIMIT 50').fetchall()]
         response=jsonify(data);response.headers['Cache-Control']='no-store';return response
@@ -200,7 +218,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 def _read_page(origin, token, after):
-    req = urllib.request.Request(origin+'/api/v1/interop/booking-events?limit=50&after='+str(after),
+    return _read_stream_page(origin,token,after,'booking-events')
+
+def _read_catalog_page(origin,token,after):
+    return _read_stream_page(origin,token,after,'catalog-events')
+
+def _read_stream_page(origin, token, after, stream):
+    req = urllib.request.Request(origin+'/api/v1/interop/'+stream+'?limit=50&after='+str(after),
         headers={'Authorization':'Bearer '+token,'Accept':'application/json'})
     with urllib.request.build_opener(_NoRedirect()).open(req, timeout=10) as response:
         raw = response.read(128001)
@@ -257,21 +281,69 @@ def sync_all(connection):
             interop_monitor.record('out',peer,'events',None,started,outcome='unavailable')
     return results
 
-def sync_peer(connection, peer):
+def _clean_catalog_event(event,peer,after):
+    if not isinstance(event,dict): raise ValueError('Invalid catalog event')
+    seq=event.get('sequence')
+    if type(seq) is not int or not after<seq<=9007199254740991: raise ValueError('Invalid sequence')
+    if event.get('provider')!=peer or event.get('eventId')!=peer+':catalog:'+str(seq):
+        raise ValueError('Invalid identity')
+    if event.get('type') not in ('catalog.created','catalog.changed','catalog.deleted'):
+        raise ValueError('Invalid type')
+    resource=event.get('resourceId')
+    if not isinstance(resource,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',resource):
+        raise ValueError('Invalid resource')
+    for key in ('priceChanged','capacityChanged'):
+        if type(event.get(key)) is not bool: raise ValueError('Invalid change flag')
+    stamp=event.get('occurredAt')
+    if not isinstance(stamp,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z',stamp):
+        raise ValueError('Invalid timestamp')
+    from datetime import datetime
+    datetime.fromisoformat(stamp.replace('Z','+00:00'))
+    return {k:event[k] for k in ('eventId','sequence','provider','type','resourceId','priceChanged','capacityChanged','occurredAt')}
+
+def catalog_revisions(connection):
+    scope=os.getenv('BOOKING_EVENT_SCOPE','')
+    return {peer:connection.execute('SELECT COALESCE(MAX(sequence),0) FROM catalog_event_inbox WHERE scope=? AND provider=?',(scope,peer)).fetchone()[0] for peer in ('hotel','transport')}
+
+def sync_catalog_all(connection):
+    results={}
+    for peer in ('hotel','transport'):
+        started=time.monotonic()
+        try:
+            results[peer]=sync_catalog_peer(connection,peer)
+            ok=results[peer]['status']=='ok'
+            interop_monitor.record('out',peer,'catalog_events',200 if ok else None,started,data=results[peer],outcome='success' if ok else 'disabled')
+        except Exception:
+            connection.rollback()
+            results[peer]={'status':'unavailable'}
+            interop_monitor.record('out',peer,'catalog_events',None,started,outcome='unavailable')
+    return results
+
+def sync_catalog_peer(connection,peer):
+    if os.getenv('CATALOG_EVENT_SYNC_ENABLED','')!='true':
+        return {'status':'disabled'}
+    return _sync_stream(connection,peer,True)
+
+def sync_peer(connection,peer):
+    return _sync_stream(connection,peer,False)
+
+def _sync_stream(connection, peer, catalog):
     scope=os.getenv('BOOKING_EVENT_SCOPE','')
     origin = _ORIGINS.get(scope,{}).get(peer)
     token=os.getenv('BOOKING_EVENT_'+peer.upper()+'_TOKEN','')
     if not origin or not 32<=len(token)<=256 or any(c.isspace() for c in token):
         return {'status':'disabled'}
-    after=connection.execute("SELECT COALESCE(MAX(sequence),0) FROM booking_event_inbox WHERE scope=? AND provider=?",(scope,peer)).fetchone()[0]
-    page=_read_page(origin,token,after)
+    table='catalog_event_inbox' if catalog else 'booking_event_inbox'
+    after=connection.execute(f"SELECT COALESCE(MAX(sequence),0) FROM {table} WHERE scope=? AND provider=?",(scope,peer)).fetchone()[0]
+    page=(_read_catalog_page if catalog else _read_page)(origin,token,after)
+    if not isinstance(page,dict): raise ValueError('Invalid page')
     events=page.get('events')
     if not isinstance(events,list) or len(events)>50 or type(page.get('hasMore')) is not bool:
         raise ValueError('Invalid page')
     normalized=[]
     cursor=after
     for event in events:
-        clean=_clean_event(event,peer,cursor)
+        clean=(_clean_catalog_event if catalog else _clean_event)(event,peer,cursor)
         normalized.append(clean)
         cursor=clean['sequence']
     if type(page.get('nextCursor')) is not int or page['nextCursor']!=cursor or (page['hasMore'] and not events):
@@ -279,13 +351,13 @@ def sync_peer(connection, peer):
     try:
         for event in normalized:
             payload=json.dumps(event,separators=(',',':'))
-            connection.execute("INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?) ON CONFLICT(scope,provider,sequence) DO NOTHING",
+            connection.execute(f"INSERT INTO {table}(scope,provider,sequence,payload) VALUES(?,?,?,?) ON CONFLICT(scope,provider,sequence) DO NOTHING",
                 (scope,peer,event['sequence'],payload))
             # Another sync may have committed this sequence since our read.
             # An identical replay is safe; a conflicting immutable event must
             # reject the entire page rather than advance the cursor silently.
             stored=connection.execute(
-                "SELECT payload FROM booking_event_inbox WHERE scope=? AND provider=? AND sequence=?",
+                f"SELECT payload FROM {table} WHERE scope=? AND provider=? AND sequence=?",
                 (scope,peer,event['sequence'])).fetchone()
             if stored is None or json.loads(stored['payload']) != event:
                 raise ValueError('Conflicting event replay')

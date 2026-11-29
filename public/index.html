@@ -4146,18 +4146,18 @@
             const btn=document.getElementById('btnPayNow'); if(btn)btn.disabled=true;
             let changed=false;
             try {
-                let revisions={};
-                try { revisions=(await api(`/bookings/${encodeURIComponent(b.code)}/addon-revisions`)).revisions || {}; } catch(e) { force=true; }
+                let revisions={},catalogRevisions={};
+                try { const r=await api(`/bookings/${encodeURIComponent(b.code)}/addon-revisions`); revisions=r.revisions||{};catalogRevisions=r.catalogRevisions||{}; } catch(e) { force=true; }
                 if (_basket!==active || !document.getElementById('payBasket')) return false;
                 // Even without events, poll the actual provider periodically.
-                if (!force && Date.now()-(active.checkedAt||0)<60000 && ['hotel','transport'].every(p => (active.revisions?.[p]??0)===(revisions[p]??0))) return true;
+                if (!force && Date.now()-(active.checkedAt||0)<60000 && ['hotel','transport'].every(p => (active.revisions?.[p]??0)===(revisions[p]??0) && (active.catalogRevisions?.[p]??0)===(catalogRevisions[p]??0))) return true;
                 const selected=basketPicks();
                 await Promise.all(['hotel','transport'].map(async p=>{
-                    let next=[];let revision=active.revisions?.[p]??0;
+                    let next=[];let revision=active.revisions?.[p]??0,catalogRevision=active.catalogRevisions?.[p]??0;
                     try {
                         const data=await api(`/bookings/${encodeURIComponent(b.code)}/addon-offers?provider=${p}`);
                         if (data.available && Array.isArray(data.offers)) next=data.offers.slice(0,6);
-                        revision=data.revision??revision;
+                        revision=data.revision??revision;catalogRevision=data.catalogRevision??catalogRevision;
                     } catch(e) { /* unavailable means no offer can remain selected */ }
                     if (_basket!==active) return;
                     const picks=[];
@@ -4167,7 +4167,7 @@
                         else changed=true;
                     }
                     active.offers[p]=next; active.available[p]=next.length>0; active.pick[p]=picks;
-                    active.revisions[p]=revision;
+                    active.revisions[p]=revision;active.catalogRevisions[p]=catalogRevision;
                 }));
                 if (_basket!==active || !document.getElementById('payBasket')) return false;
                 active.checkedAt=Date.now();
@@ -4180,7 +4180,7 @@
         async function loadBasket(b) {
             if (_basket.code === b.code && (_basket.loaded || _basket.loading)) { renderBasket(); return; }
             _basket = { code: b.code, loaded: false, loading: true, region: '', offers: { hotel: [], transport: [] }, available: { hotel: false, transport: false },
-                pick: { hotel: [], transport: [] }, consent: false, phone: b.phone || '', revisions:{hotel:0,transport:0},checkedAt:0,review:false };
+                pick: { hotel: [], transport: [] }, consent: false, phone: b.phone || '', revisions:{hotel:0,transport:0},catalogRevisions:{hotel:0,transport:0},checkedAt:0,review:false };
             const active = _basket;
             const currentView = () => _basket === active && _payState.booking === b && location.hash === `#/bayar/${b.code}` && !!document.getElementById('payBasket');
             renderBasket();
@@ -4200,7 +4200,7 @@
                     if (!currentView()) return;
                     _basket.offers[p] = (r.offers || []).slice(0, 6);
                     _basket.available[p] = !!r.available && _basket.offers[p].length > 0;
-                    _basket.revisions[p]=r.revision??0;
+                    _basket.revisions[p]=r.revision??0;_basket.catalogRevisions[p]=r.catalogRevision??0;
                     if (r.regionId) _basket.region = r.regionId;
                 } catch (e) { if (currentView()) active.available[p] = false; }
             }));

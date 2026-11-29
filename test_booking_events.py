@@ -12,6 +12,7 @@ class TestBookingEventFeed(unittest.TestCase):
         self.conn.execute('CREATE TABLE bookings(code TEXT PRIMARY KEY,destination_id INTEGER,visit_date TEXT,qty INTEGER,status TEXT,name TEXT,email TEXT,phone TEXT)')
         booking_events.install(self.conn)
         booking_events.install(self.conn)
+        self.conn.execute('CREATE TABLE catalog_event_inbox(scope TEXT NOT NULL,provider TEXT NOT NULL,sequence INTEGER NOT NULL,payload TEXT NOT NULL,received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(scope,provider,sequence))')
         booking_events.interop_monitor.install(self.conn)
         self.conn.commit()
         app = Flask(__name__)
@@ -74,6 +75,32 @@ class TestBookingEventFeed(unittest.TestCase):
         self.conn.commit()
         self.assertEqual(len(self.feed().json['events']),1)
         self.assertEqual(catalog().json['events'],events)
+
+    def test_catalog_consumer_independent_cursor_and_validation(self):
+        event={'eventId':'hotel:catalog:1','sequence':1,'provider':'hotel','type':'catalog.changed',
+               'resourceId':'R1','priceChanged':True,'capacityChanged':False,
+               'occurredAt':'2026-11-29T06:00:00.000Z','private':'discard'}
+        path='/api/v1/admin/catalog-events/sync'
+        staff={'X-Test-Staff':'yes'}
+        self.assertEqual(self.client.post(path).status_code,401)
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_HOTEL_TOKEN':self.token,
+                                   'BOOKING_EVENT_TRANSPORT_TOKEN':'','CATALOG_EVENT_SYNC_ENABLED':'true'}):
+            with patch.object(booking_events,'_read_catalog_page',return_value={'events':[event],'nextCursor':1,'hasMore':False}):
+                self.assertEqual(self.client.post(path,headers=staff).json['peers']['hotel']['status'],'ok')
+            self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],1)
+            self.assertEqual(booking_events.revisions(self.conn)['hotel'],0)
+            self.assertNotIn('discard',self.conn.execute('SELECT payload FROM catalog_event_inbox').fetchone()[0])
+            with patch.object(booking_events,'_read_catalog_page',return_value={'events':[],'nextCursor':1,'hasMore':False}) as read:
+                self.assertEqual(booking_events.sync_catalog_peer(self.conn,'hotel')['received'],0)
+                self.assertEqual(read.call_args.args[2],1)
+            invalid={**event,'sequence':2,'eventId':'hotel:catalog:2','priceChanged':1}
+            with patch.object(booking_events,'_read_catalog_page',return_value={'events':[invalid],'nextCursor':2,'hasMore':False}):
+                self.assertEqual(self.client.post(path,headers=staff).json['peers']['hotel']['status'],'unavailable')
+            self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],1)
+            self.assertEqual(self.client.get('/api/v1/admin/interop-monitor',headers=staff).json['catalogRevisions']['hotel'],1)
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production','CATALOG_EVENT_SYNC_ENABLED':'false'}):
+            self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],0)
+            self.assertEqual(booking_events.sync_catalog_peer(self.conn,'hotel')['status'],'disabled')
 
     def test_transaction_rollback_and_replay(self):
         self.insert()

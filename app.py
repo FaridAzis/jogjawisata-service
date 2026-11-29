@@ -840,11 +840,12 @@ def addon_offers(code):
     provider = request.args.get('provider', '')
     if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
     revision=booking_events.revisions(db())[provider]
+    catalog_revision=booking_events.catalog_revisions(db())[provider]
     started=time.monotonic()
     def respond(offers, outcome, region=None):
         # Preserve the existing customer API while distinguishing a verified
         # empty catalogue from a failed read in staff communication evidence.
-        data={'provider':provider,'available':bool(offers),'offers':offers,'revision':revision}
+        data={'provider':provider,'available':bool(offers),'offers':offers,'revision':revision,'catalogRevision':catalog_revision}
         if region: data['regionId']='diy:'+region
         interop_monitor.record('out',provider,'availability_refresh',
             200 if outcome=='success' else None,started,
@@ -870,7 +871,7 @@ def addon_revisions(code):
     r=one(code)
     if not r: return err('Booking tidak ditemukan',404)
     if not can_modify_booking(r): return err('Akses ditolak',403)
-    response=jsonify(revisions=booking_events.revisions(db()))
+    response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()))
     response.headers['Cache-Control']='no-store';return response
 
 @api_bp.get('/bookings/<code>/addons')
