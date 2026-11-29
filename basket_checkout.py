@@ -65,7 +65,7 @@ def _public_item(row):
     return {'itemId':row['item_id'],'provider':row['provider'],'state':row['state'],
             'holdId':row['hold_id'],'totalPrice':row['expected_total'],
             'voucher':json.loads(row['voucher']) if paid and row['state']=='CONFIRMED' and row['voucher'] else None,
-            'paymentState':'paid' if paid else 'unpaid' if row['state'] in ('HELD','RELEASED','HOLD_FAILED','HOLD_PENDING') else row['payment_state'],
+            'paymentState':'paid' if paid else 'unpaid' if row['state'] in ('HELD','RELEASED','HOLD_FAILED','HOLD_PENDING') else (row['payment_state'] or 'unknown'),
             'settlementState':'allocated' if paid and row['state']=='CONFIRMED' else 'pending',
             **({'errorCode':row['error_code']} if row['error_code'] else {})}
 
@@ -217,7 +217,7 @@ def checkout(conn,code,requests,method,customer,now):
             d=addons._call(p,'POST','/holds',key=_key('hold',code,item),body={
               'offerId':row['offer_id'],'quantity':1,'externalRef':_ref(code,item),'consent':True,
               'customer':{k:v for k,v in customer.items() if v}})
-            if not addons._hold_ok(p,d,_ref(code,item),row['offer_id']) or d.get('provider')!=p:
+            if not addons._hold_ok(p,d,_ref(code,item),row['offer_id']) or d.get('provider')!=p or type(d.get('totalPrice')) is not int or d['totalPrice']<0:
                 raise addons.Unknown('invalid hold')
             _item_update(conn,code,item,state='HELD',hold_id=d['holdId'],held_total=d['totalPrice'],expires_at=d.get('expiresAt') if isinstance(d.get('expiresAt'),str) else None)
             fresh=conn.execute('SELECT * FROM basket_items WHERE booking_code=? AND item_id=?',(code,item)).fetchone()
