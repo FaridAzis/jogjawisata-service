@@ -74,3 +74,36 @@ Evidence required per numbered PR: legacy and new checker; old/new regressions; 
 - Existing hashes for externalRef/idempotency keys are not the requested correlationId prefix. Establish safe deterministic format and compatibility with in-flight legacy journals.
 - Current local unfulfilled refund is not confirmed-service cancel or provider refund. Use negotiated cancelSupported and agreed policy, no replay of mutation on unknown.
 - Do not silently extend cancellation or bookingEvents capabilities before canonical approval; PM values tagged SEPAKATI are proposals.
+
+
+## Verified baseline CI and canonical review checklist (29 Nov, 23:52 WIB)
+
+All 10 existing candidate workflows completed successfully, before the canonical upgrade:
+
+| Provider | Pinned candidate | Successful runs |
+|---|---|---|
+| Stay | a7a7ce47a39326fa04a8fc7a19bf89a1d7cbdd2d | 46266123564, 46266123665, 46266123566, 46266123559 |
+| Trans | 71c582ba59b1eca3117aca45bd68d5ebec3328f0 | 46267555637, 46267555553 |
+| Wisata | ba4d9e6fa45a7576409d2d167f2be905ee3275d7 | 46266047938, 46266047937, 46266047978, 46266047967 |
+
+Trans verify job 141360850445 explicitly reported 65 Node tests passed, 6 addon_interop and 3 booking_event Rust tests passed (filtered suites), and:
+- PASS Rust Worker/D1 partial refund: terminal fixture evidence, wrong amount rejected, exact refund, voucher preserved, owner guard and replay.
+- PASS actual Rust Worker/D1 origin checkout with provider fixtures: multiple offers, one receipt, lost response GET, replay, owner guard and reverse release.
+
+These are baseline results only; do not describe provider fixture refunds as end-to-end actual provider refunds. Do not describe local or remote-storage tests as HTTPS staging acceptance.
+
+### Concrete review points for the canonical PR
+
+Source inspection of src/booking-events.mjs (Stay), src/booking_events.rs (Trans), and booking_events.py (Wisata) confirms all three emit provider:sequence eventId, nextCursor/hasMore, booking.created/booking.changed, previousStatus and occurredAt, with separate feed credentials. All three currently omit schemaVersion in their booking event payload; all also emit previousDate. Preserve previousDate compatibility (especially reschedules) while aligning the new schema; do not silently remove a legacy field. Existing status values are provider-specific, including uppercase Wisata values. Distinguish event status from the seven standardized public state fields. Catalogue feeds are already separate streams with provider:catalog:sequence IDs; avoid reusing their cursor as booking-event cursor.
+
+Review the canonical contract before any numbered implementation:
+- Existing 0.2 six operations and checker remain unchanged for legacy clients; new advertised operations and version checks are additive.
+- Test payment amount mismatch with unchanged hold, exact reference replay and 0.2 unpaid confirm semantics.
+- Test feed auth separation, monotonic ordering and cursor, schemaVersion, previousDate compatibility, no PII and no cursor advance on malformed or failed page.
+- Test cancel only after reserved, capability disabled behavior, partner isolation, stable idempotent response, changed request rejection, policy refund amount, single stock restoration, event exactly once; release remains invalid for a reserved hold.
+- Verify canonical interpretation of released vs cancelled without rewriting historical journal data; resolve unknown outcomes without claiming a terminal status.
+- Confirm proposed 3 lines/type and 2-minute cadence are the approved values, not assumptions.
+- Review correlationId prefix constraints against existing idempotency/reference length limits and W3C traceparent propagation; preserve in-flight legacy keys.
+- Check status schema and log/CSV documentation plus flags template actually exist at the approved commit.
+
+As of this review, canonical main still reports 0.2.0; the open PR list has no 0.3.0 contract PR. Numbered provider implementation remains gated. This is evidence and review preparation only; no runtime changes or new tests executed by this audit.
