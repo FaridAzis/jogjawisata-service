@@ -34,5 +34,29 @@ class TestProductionSafety(unittest.TestCase):
         with patch.object(app, 'IS_VERCEL', True), patch.dict('os.environ', {'VERCEL_ENV':'preview'}):
             with self.assertRaisesRegex(RuntimeError,'isolated staging'):
                 app.verify_vercel_target()
-        with patch.object(app, 'IS_VERCEL', True), patch.dict('os.environ', {'VERCEL_ENV':'production'}):
+
+    def test_staging_only_guard_requires_exact_database_and_distinct_credentials(self):
+        env = {'VERCEL_ENV':'production', 'WISATA_STAGING_ONLY':'true',
+               'SECRET_KEY':'s'*32, 'INTEROP_OFFER_SIGNING_KEY':'k'*32,
+               'PARTNER_KEYS':'itinerary:'+('i'*32)+',hotel:'+('h'*32)+',transport:'+('t'*32),
+               'ADDON_ENABLED':'false', 'WEBHOOK_URLS':''}
+        with patch.object(app, 'IS_VERCEL', True), patch.dict('os.environ', env, clear=True), \
+             patch.object(app.db_turso, 'TURSO_DATABASE_URL', app.STAGING_DATABASE), \
+             patch.object(app.db_turso, 'TURSO_AUTH_TOKEN', 'synthetic-test-only'):
             app.verify_vercel_target()
+            with patch.object(app.db_turso, 'TURSO_DATABASE_URL', 'libsql://unapproved.example.invalid'):
+                with self.assertRaisesRegex(RuntimeError, 'target not approved'):
+                    app.verify_vercel_target()
+            with patch.object(app.db_turso, 'TURSO_AUTH_TOKEN', ''):
+                with self.assertRaisesRegex(RuntimeError, 'credential missing'):
+                    app.verify_vercel_target()
+            for key,value,match in [('WISATA_STAGING_ONLY','','isolated staging'),
+                                    ('SECRET_KEY','','signing and session'),
+                                    ('PARTNER_KEYS','itinerary:'+('i'*32),'partner credentials'),
+                                    ('PARTNER_KEYS','itinerary:'+('i'*32)+',hotel:'+('i'*32)+',transport:'+('t'*32),'partner credentials'),
+                                    ('ADDON_ENABLED','true','Outbound booking'),
+                                    ('WEBHOOK_URLS','https://example.invalid','Outbound booking')]:
+                with self.subTest(key=key), patch.dict('os.environ',{key:value}):
+                    with self.assertRaisesRegex(RuntimeError,match):
+                        app.verify_vercel_target()
+

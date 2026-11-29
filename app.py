@@ -1491,12 +1491,28 @@ booking_events.register(api_bp,db,admin_only)
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 
+# This branch is a staging-only release candidate. Never merge this guard to main.
+STAGING_DATABASE = 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+
 def verify_vercel_target():
-    # The ordinary project preview has previously shared the production database.
-    # Deny preview imports BEFORE init() can migrate or write to that database.
-    # Use the dedicated, separately configured staging project for HTTPS acceptance.
-    if IS_VERCEL and os.getenv('VERCEL_ENV') == 'preview':
-        raise RuntimeError('Shared-project preview runtime disabled; use isolated staging')
+    if not IS_VERCEL:
+        return
+    # Dedicated staging project has its own Vercel production slot; the ordinary
+    # application's production slot must never receive this release candidate.
+    # Fail BEFORE init() or any database connection/migration.
+    if os.getenv('VERCEL_ENV') != 'production' or os.getenv('WISATA_STAGING_ONLY') != 'true':
+        raise RuntimeError('Deploy only to the isolated staging project')
+    if db_turso.TURSO_DATABASE_URL != STAGING_DATABASE:
+        raise RuntimeError('Staging database target not approved')
+    if not db_turso.is_turso_configured():
+        raise RuntimeError('Staging database credential missing')
+    if len(os.getenv('SECRET_KEY', '')) < 32 or len(os.getenv('INTEROP_OFFER_SIGNING_KEY', '')) < 32:
+        raise RuntimeError('Staging signing and session keys required')
+    keys = parse_partner_keys()
+    if not {'itinerary', 'hotel', 'transport'}.issubset(keys) or len(set(keys.values())) != len(keys):
+        raise RuntimeError('Separate staging partner credentials required')
+    if os.getenv('ADDON_ENABLED', '').lower() == 'true' or os.getenv('WEBHOOK_URLS', '').strip():
+        raise RuntimeError('Outbound booking and webhooks disabled in provider acceptance staging')
 
 verify_vercel_target()
 if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
