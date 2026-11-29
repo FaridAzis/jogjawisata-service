@@ -4470,6 +4470,7 @@
 
         window.doPay = async function (code) {
             const view = _payState, basket = _basket;
+            let ownsPayment = false;
             const currentView = () => _payState === view && _basket === basket && view.booking?.code === code && location.hash === `#/bayar/${code}` && !!document.getElementById('btnPayNow');
             if (!currentView() || view.expired) return;
             if (_basket.existing || _basket.loading || _basket.refreshing || _basket.review || _basketPaying) { toast('Periksa status keranjang terlebih dahulu.', 'info'); return; }
@@ -4479,7 +4480,8 @@
             try {
                 if (basketPicks().length && !await refreshBasket(true)) { toast('Periksa kembali pilihan add-on.', 'info'); return; }
                 if (!currentView() || view.expired) return;
-                _basketPaying=true; if (btn) btn.disabled=true;
+                if (_basketPaying) return;
+                _basketPaying=true; ownsPayment=true; if (btn) btn.disabled=true;
                 if (basketPicks().length) {
                     const bad = basketValidate();
                     if (bad) { toast(bad, 'error'); if (btn) { btn.disabled = false; btn.classList.remove('btn-loading'); } return; }
@@ -4504,7 +4506,7 @@
                 if (btn) { btn.disabled = false; btn.classList.remove('btn-loading'); }
                 if (e.status === 410) { _payState.expired = true; renderPayment(); }
                 else if (e.status === 409 || e.status === 503) { _basket.loaded = false; _basket.loading = false; await loadBasket(_payState.booking); }
-            } finally { _basketPaying=false; if (btn) btn.classList.remove('btn-loading'); if (_payState.method && document.getElementById('btnPayNow')) selectPayMethod(_payState.method); }
+            } finally { if (ownsPayment) _basketPaying=false; if (btn) btn.classList.remove('btn-loading'); if (_payState.method && document.getElementById('btnPayNow')) selectPayMethod(_payState.method); }
         };
 
         window.cancelPayBooking = async function (code) {
