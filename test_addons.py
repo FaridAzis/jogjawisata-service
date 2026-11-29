@@ -253,6 +253,37 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(len([c for c in self.fake.calls if c[2].endswith('/confirm')]),1)
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/release')])
 
+    def test_09a_timeout_recovery_requires_provider_identity_and_integer_amount(self):
+        for field in ('provider','externalRef','totalPrice'):
+            with self.subTest(field=field):
+                code=self.booking()
+                original=self.fake.http
+
+                def ambiguous(method,url,headers,body,timeout):
+                    status,data=original(method,url,headers,body,timeout)
+                    if method=='POST' and url.endswith('/confirm'):
+                        # Provider committed, but the confirmation reply was lost.
+                        raise OSError('timeout after commit')
+                    if method=='GET' and '/holds/' in url:
+                        data=dict(data)
+                        data[field]=float(data[field]) if field=='totalPrice' else 'wrong-identity'
+                    return status,data
+
+                addons._http=ambiguous
+                try:
+                    out=self.checkout(code,providers=('hotel',)).get_json()
+                    self.assertEqual(out['status'],'UNKNOWN',out)
+                    self.assertEqual(out['order']['paymentState'],'paid')
+                    self.assertIsNone(out['addons'][0]['voucher'])
+                    self.assertEqual(out['addons'][0]['state'],'CONFIRM_UNKNOWN')
+                finally:
+                    addons._http=original
+                writes=sum(c[1]=='POST' for c in self.fake.calls)
+                recovered=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth).get_json()
+                self.assertEqual(recovered['status'],'CONFIRMED',recovered)
+                self.assertTrue(recovered['addons'][0]['voucher'])
+                self.assertEqual(sum(c[1]=='POST' for c in self.fake.calls),writes)
+
     def test_10_no_consent_no_addon_call(self):
         code = self.booking()
         r = self.checkout(code, consent=False)
