@@ -516,6 +516,196 @@ def get_openapi_spec():
                     }
                 }
             },
+            "/api/v1/bookings/{code}/checkout": {
+                "post": {
+                    "tags": [
+                        "Bookings"
+                    ],
+                    "summary": "One simulated origin checkout for ticket and distinct add-on offers",
+                    "security": [
+                        {
+                            "userToken": []
+                        }
+                    ],
+                    "parameters": [
+                        {
+                            "name": "code",
+                            "in": "path",
+                            "required": True,
+                            "schema": {
+                                "type": "string"
+                            }
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": [
+                                        "payment",
+                                        "consent",
+                                        "customer",
+                                        "addons"
+                                    ],
+                                    "properties": {
+                                        "payment": {
+                                            "type": "object",
+                                            "required": [
+                                                "method"
+                                            ],
+                                            "properties": {
+                                                "method": {
+                                                    "type": "string",
+                                                    "enum": [
+                                                        "qris",
+                                                        "va_bca",
+                                                        "va_bni",
+                                                        "va_mandiri",
+                                                        "gopay",
+                                                        "ovo",
+                                                        "dana"
+                                                    ]
+                                                }
+                                            }
+                                        },
+                                        "consent": {
+                                            "type": "boolean",
+                                            "enum": [
+                                                True
+                                            ]
+                                        },
+                                        "customer": {
+                                            "type": "object",
+                                            "required": [
+                                                "phone"
+                                            ],
+                                            "properties": {
+                                                "phone": {
+                                                    "type": "string",
+                                                    "minLength": 9,
+                                                    "maxLength": 20
+                                                }
+                                            }
+                                        },
+                                        "addons": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "maxItems": 6,
+                                            "items": {
+                                                "type": "object",
+                                                "required": [
+                                                    "provider",
+                                                    "offerId",
+                                                    "expectedTotalPrice"
+                                                ],
+                                                "properties": {
+                                                    "provider": {
+                                                        "type": "string",
+                                                        "enum": [
+                                                            "hotel",
+                                                            "transport"
+                                                        ]
+                                                    },
+                                                    "offerId": {
+                                                        "type": "string",
+                                                        "maxLength": 400
+                                                    },
+                                                    "expectedTotalPrice": {
+                                                        "type": "integer",
+                                                        "minimum": 0,
+                                                        "maximum": 1000000000
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Persisted result, including explicit order and per-service status; not necessarily all confirmed"
+                        },
+                        "400": {
+                            "description": "Invalid selection, consent or contact"
+                        },
+                        "403": {
+                            "description": "Not owner"
+                        },
+                        "409": {
+                            "description": "Immutable basket conflict or review required; no new charge"
+                        },
+                        "503": {
+                            "description": "Provider unavailable or unresolved processing; do not repeat with new transaction"
+                        }
+                    }
+                }
+            },
+            "/api/v1/bookings/{code}/addons": {
+                "get": {
+                    "tags": [
+                        "Bookings"
+                    ],
+                    "summary": "Read persisted order, allocations and per-service status",
+                    "security": [
+                        {
+                            "userToken": []
+                        }
+                    ],
+                    "parameters": [
+                        {
+                            "name": "code",
+                            "in": "path",
+                            "required": True,
+                            "schema": {
+                                "type": "string"
+                            }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Order and add-on statuses"
+                        },
+                        "403": {
+                            "description": "Not owner"
+                        }
+                    }
+                }
+            },
+            "/api/v1/bookings/{code}/addons/reconcile": {
+                "post": {
+                    "tags": [
+                        "Bookings"
+                    ],
+                    "summary": "Reconcile paid basket using read-only GET on provider holds",
+                    "security": [
+                        {
+                            "userToken": []
+                        }
+                    ],
+                    "parameters": [
+                        {
+                            "name": "code",
+                            "in": "path",
+                            "required": True,
+                            "schema": {
+                                "type": "string"
+                            }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Current order and allocation status; no provider writes"
+                        },
+                        "403": {
+                            "description": "Not owner"
+                        }
+                    }
+                }
+            },
             "/api/v1/bookings/{code}/cancel": {
                 "post": {
                     "tags": ["Bookings"],
