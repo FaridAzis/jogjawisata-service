@@ -48,6 +48,30 @@ def install(connection):
     for statement in (_TABLE, _INSERT, _UPDATE, _DELETE, _INBOX):
         connection.execute(statement)
 
+# Separate catalogue feed: existing booking-only consumers remain compatible.
+_CATALOG_TABLE = """CREATE TABLE IF NOT EXISTS catalog_event_outbox(
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+    price_changed INTEGER NOT NULL, capacity_changed INTEGER NOT NULL,
+    occurred_at TEXT NOT NULL
+)"""
+
+def install_catalog(connection):
+    connection.execute(_CATALOG_TABLE)
+    for operation,kind,row,price,capacity,condition in (
+        ('INSERT','catalog.created','NEW','1','1',''),
+        ('UPDATE','catalog.changed','NEW',
+         '(OLD.price IS NOT NEW.price OR OLD.price_max IS NOT NEW.price_max OR OLD.price_weekend IS NOT NEW.price_weekend OR OLD.price_label IS NOT NEW.price_label)',
+         '(OLD.daily_quota IS NOT NEW.daily_quota)',
+         'WHEN OLD.region IS NOT NEW.region OR OLD.name IS NOT NEW.name OR OLD.description IS NOT NEW.description OR OLD.photos IS NOT NEW.photos OR OLD.price_label IS NOT NEW.price_label OR OLD.price IS NOT NEW.price OR OLD.price_max IS NOT NEW.price_max OR OLD.price_weekend IS NOT NEW.price_weekend OR OLD.daily_quota IS NOT NEW.daily_quota'),
+        ('DELETE','catalog.deleted','OLD','1','1',''),
+    ):
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS catalog_event_{operation.lower()}_v1
+            AFTER {operation} ON destinations {condition} BEGIN
+            INSERT INTO catalog_event_outbox(event_type,resource_id,price_changed,capacity_changed,occurred_at)
+            VALUES('{kind}',CAST({row}.id AS TEXT),{price},{capacity},strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+            END""")
+
 def _authorized():
     header = request.headers.get('Authorization', '')
     if not header.startswith('Bearer '):
@@ -106,6 +130,33 @@ def register(blueprint, database, staff_authorized=lambda: False):
             })
         response = jsonify(events=events, nextCursor=events[-1]['sequence'] if events else after, hasMore=len(rows)>limit)
         response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @blueprint.get('/interop/catalog-events')
+    def catalog_event_feed():
+        peer=_authorized()
+        if not peer:
+            return jsonify(code='UNAUTHORIZED',message='Booking event credential required'),401
+        if hasattr(interop_monitor.g,'interop_records'):
+            interop_monitor.g.event_peer=peer
+        try:
+            a=request.args.get('after','0')
+            l=request.args.get('limit','50')
+            if not re.fullmatch(r'[0-9]{1,16}',a) or not re.fullmatch(r'[0-9]{1,3}',l):
+                raise ValueError()
+            after,limit=int(a),int(l)
+            if not 0<=after<=9007199254740991 or not 1<=limit<=100:
+                raise ValueError()
+        except (TypeError,ValueError):
+            return jsonify(code='INVALID_CURSOR',message='Invalid event cursor or page size'),400
+        rows=database().execute('SELECT * FROM catalog_event_outbox WHERE sequence>? ORDER BY sequence LIMIT ?',(after,limit+1)).fetchall()
+        events=[{'eventId':'wisata:catalog:'+str(r['sequence']),
+                 'sequence':r['sequence'],'provider':'wisata','type':r['event_type'],
+                 'resourceId':r['resource_id'],'priceChanged':bool(r['price_changed']),
+                 'capacityChanged':bool(r['capacity_changed']),'occurredAt':r['occurred_at']}
+                for r in rows[:limit]]
+        response=jsonify(events=events,nextCursor=events[-1]['sequence'] if events else after,hasMore=len(rows)>limit)
+        response.headers['Cache-Control']='no-store'
         return response
 
     @blueprint.get('/admin/booking-events')
