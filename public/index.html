@@ -2678,6 +2678,7 @@
 
         async function route() {
             clearInterval(_basketRefreshTimer);
+            clearInterval(_payTimer);
             const hash = location.hash || '#/';
             if (_inbound && !/^#\/(wisata\/\d+|masuk|daftar)$/.test(hash)) _inbound = null;
             window.scrollTo(0, 0);
@@ -3937,7 +3938,7 @@
         <span style="font-size:0.725rem;background:rgba(200,98,42,0.12);color:var(--clr-primary);padding:2px 8px;border-radius:var(--r-full);font-weight:700">Navigasi mitra</span>
       </div>
       <p style="font-size:0.78rem;color:var(--text-3);margin-bottom:0.75rem;line-height:1.4">
-        Sebelum final pemesanan, Anda bisa memilih opsi hotel & rental kendaraan. Pembayaran hotel diselesaikan di JogjaStay dan kendaraan di JogjaTrans (aplikasi ini hanya memproses tiket wisata):
+        Tautan di bawah hanya untuk navigasi mitra dan transaksi terpisah. Untuk memasukkan hotel atau kendaraan ke satu pembayaran simulasi JogjaWisata, pilih penawaran reservasi langsung pada halaman pembayaran jika tersedia.
       </p>
       
       <div id="step3HotelBox" class="trip-addon-item ${h ? 'selected' : ''}">
@@ -4180,28 +4181,30 @@
             if (_basket.code === b.code && (_basket.loaded || _basket.loading)) { renderBasket(); return; }
             _basket = { code: b.code, loaded: false, loading: true, region: '', offers: { hotel: [], transport: [] }, available: { hotel: false, transport: false },
                 pick: { hotel: [], transport: [] }, consent: false, phone: b.phone || '', revisions:{hotel:0,transport:0},checkedAt:0,review:false };
+            const active = _basket;
+            const currentView = () => _basket === active && _payState.booking === b && location.hash === `#/bayar/${b.code}` && !!document.getElementById('payBasket');
             renderBasket();
             try {
                 const current = await api(`/bookings/${encodeURIComponent(b.code)}/addons`);
-                if (_basket.code !== b.code) return;
+                if (!currentView()) return;
                 if (current.order || current.status === 'LEGACY_REVIEW') {
                     _basket.existing = current; b.basketLinked=true; _basket.loading = false; _basket.loaded = true; renderBasket(); return;
                 }
             } catch (e) {
-                if (_basket.code !== b.code) return;
+                if (!currentView()) return;
                 _basket.existing = {status:'STATUS_UNAVAILABLE'}; _basket.loading = false; _basket.loaded = true; renderBasket(); return;
             }
             await Promise.all(['hotel', 'transport'].map(async p => {
                 try {
                     const r = await api(`/bookings/${encodeURIComponent(b.code)}/addon-offers?provider=${p}`);
-                    if (_basket.code !== b.code) return;
+                    if (!currentView()) return;
                     _basket.offers[p] = (r.offers || []).slice(0, 6);
                     _basket.available[p] = !!r.available && _basket.offers[p].length > 0;
                     _basket.revisions[p]=r.revision??0;
                     if (r.regionId) _basket.region = r.regionId;
-                } catch (e) { _basket.available[p] = false; }
+                } catch (e) { if (currentView()) active.available[p] = false; }
             }));
-            if (_basket.code !== b.code) return;
+            if (!currentView()) return;
             _basket.loading = false; _basket.loaded = true; _basket.checkedAt=Date.now();
             if (_payState.booking && _payState.booking.code === b.code) {
                 renderBasket(); clearInterval(_basketRefreshTimer);
@@ -4332,13 +4335,20 @@
 
         async function viewPayment(code) {
             clearInterval(_payTimer);
+            clearInterval(_basketRefreshTimer);
+            _payState = { booking: null, method: null, expired: false };
+            _basket = { code:null, offers:{hotel:[],transport:[]}, pick:{hotel:[],transport:[]}, consent:false, phone:'' };
             app.innerHTML = `<div class="page-wrapper"><div class="section" style="padding-top:calc(var(--nav-h)+2rem);max-width:560px"><div id="payRoot">${skeletonCard()}</div></div></div>`;
+            const root = document.getElementById('payRoot');
+            const active = () => root === document.getElementById('payRoot') && location.hash === `#/bayar/${code}`;
             try {
                 const b = await api(`/bookings/${code}`);
+                if (!active()) return;
                 _payState = { booking: b, method: null, expired: false };
                 renderPayment();
             } catch (e) {
-                document.getElementById('payRoot').innerHTML = `<div class="empty-state"><div class="empty-state-icon">⚠️</div><h3>Pesanan tidak ditemukan</h3><button class="btn btn-primary" style="margin-top:1rem" onclick="location.hash='#/pesanan'">Kembali ke Pesanan Saya</button></div>`;
+                if (!active()) return;
+                root.innerHTML = `<div class="empty-state"><div class="empty-state-icon">⚠️</div><h3>Pesanan tidak ditemukan</h3><button class="btn btn-primary" style="margin-top:1rem" onclick="location.hash='#/pesanan'">Kembali ke Pesanan Saya</button></div>`;
             }
         }
 
@@ -4459,12 +4469,16 @@
         };
 
         window.doPay = async function (code) {
+            const view = _payState, basket = _basket;
+            const currentView = () => _payState === view && _basket === basket && view.booking?.code === code && location.hash === `#/bayar/${code}` && !!document.getElementById('btnPayNow');
+            if (!currentView() || view.expired) return;
             if (_basket.existing || _basket.loading || _basket.refreshing || _basket.review || _basketPaying) { toast('Periksa status keranjang terlebih dahulu.', 'info'); return; }
             if (!_payState.method) { toast('Pilih metode pembayaran dulu', 'error'); return; }
             const btn = document.getElementById('btnPayNow');
             if (btn) { btn.disabled = true; btn.classList.add('btn-loading'); }
             try {
                 if (basketPicks().length && !await refreshBasket(true)) { toast('Periksa kembali pilihan add-on.', 'info'); return; }
+                if (!currentView() || view.expired) return;
                 _basketPaying=true; if (btn) btn.disabled=true;
                 if (basketPicks().length) {
                     const bad = basketValidate();
@@ -4472,6 +4486,7 @@
                     const out = await api(`/bookings/${code}/checkout`, { method: 'POST', body: JSON.stringify({
                         payment: { method: _payState.method }, consent: true, customer: { phone: _basket.phone.trim() },
                         addons: basketPicks().map(([p, o]) => ({ provider: p, offerId: o.offerId, expectedTotalPrice: o.totalPrice })) }) });
+                    if (!currentView()) return;
                     clearInterval(_payTimer);
                     if (!out.booking || out.booking.status !== 'PAID') throw new Error('Pembayaran belum terverifikasi. Periksa status pesanan.');
                     showSuccessScreen(out.booking);
@@ -4479,10 +4494,12 @@
                     return;
                 }
                 const res = await api(`/bookings/${code}/pay`, { method: 'POST', body: JSON.stringify({ method: _payState.method }) });
+                if (!currentView()) return;
                 clearInterval(_payTimer);
                 showSuccessScreen(res);
                 if (res.email_sent) toast(`Konfirmasi dikirim ke ${esc(res.email)}`, 'success');
             } catch (e) {
+                if (!currentView()) return;
                 toast(e.data && e.data.message ? e.data.message : e.message, 'error', 6000);
                 if (btn) { btn.disabled = false; btn.classList.remove('btn-loading'); }
                 if (e.status === 410) { _payState.expired = true; renderPayment(); }
