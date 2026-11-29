@@ -288,6 +288,37 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(self.checkout(code,payment=[]).status_code,400)
         self.assertEqual(self.fake.calls,[])
 
+    def test_16_durable_claim_excludes_second_checkout_and_ticket_pay(self):
+        code=self.booking()
+        # Simulate a second instance arriving while the first owns the persisted claim.
+        from unittest.mock import patch
+        original=self.fake.http
+        seen=[]
+        def nested(method,url,headers,body,timeout):
+            if not seen and method=='POST' and url.endswith('/holds'):
+                seen.append(True)
+                other=wisata.app.test_client()
+                replay=other.post(f'/api/v1/bookings/{code}/checkout',json={
+                    'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
+                    'addons':[{'provider':p,'offerId':'off-'+p,'expectedTotalPrice':self.fake.price[p]} for p in ('hotel','transport')]},headers=self.auth)
+                self.assertEqual(replay.status_code,503)
+                self.assertEqual(other.post(f'/api/v1/bookings/{code}/pay',json={'method':'qris'},headers=self.auth).status_code,409)
+            return original(method,url,headers,body,timeout)
+        with patch.object(addons,'_http',nested):
+            out=self.checkout(code)
+        self.assertEqual(out.status_code,200,out.get_data(as_text=True))
+        self.assertEqual(len(self.fake.holds),2)
+        self.assertEqual(len([x for x in self.fake.calls if x[2].endswith('/confirm')]),2)
+        # Read the durable record through an independent connection.
+        con=sqlite3.connect(self.db_path);con.row_factory=sqlite3.Row
+        try:
+            persisted=con.execute('SELECT * FROM basket_orders WHERE booking_code=?',(code,)).fetchone()
+            self.assertEqual(persisted['payment_state'],'paid')
+            self.assertIsNone(persisted['owner'])
+            self.assertEqual(persisted['payment_reference'],out.get_json()['order']['paymentReference'])
+        finally:
+            con.close()
+
     def test_12_other_users_cannot_checkout(self):
         code = self.booking()
         r = C.post(f'/api/v1/bookings/{code}/checkout', json={'payment': {'method': 'qris'}, 'addons': []})
