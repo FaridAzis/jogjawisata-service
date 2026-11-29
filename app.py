@@ -1554,7 +1554,9 @@ def verify_vercel_target():
     keys = parse_partner_keys()
     if not {'itinerary', 'hotel', 'transport'}.issubset(keys) or len(set(keys.values())) != len(keys):
         raise RuntimeError('Separate staging partner credentials required')
-    if os.getenv('ADDON_ENABLED', '').lower() == 'true' or os.getenv('WEBHOOK_URLS', '').strip():
+    if (os.getenv('ADDON_ENABLED', '').strip().lower() == 'true' or
+            os.getenv('CATALOG_EVENT_SYNC_ENABLED', '').strip().lower() == 'true' or
+            os.getenv('WEBHOOK_URLS', '').strip()):
         raise RuntimeError('Outbound booking and webhooks disabled in provider acceptance staging')
 
 verify_vercel_target()

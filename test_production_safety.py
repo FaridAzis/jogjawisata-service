@@ -90,3 +90,29 @@ class TestProductionSafety(unittest.TestCase):
             self.assertTrue(client.get('/api/v1/health').json['databaseInitialized'])
             self.assertEqual(client.get('/api/v1/readiness').status_code, 200)
             start.assert_called_once()
+
+
+    def test_staging_provider_acceptance_never_uses_default_production_partner(self):
+        import integrations
+        env = {'VERCEL':'1', 'WISATA_STAGING_ONLY':'true'}
+        with patch.dict('os.environ', env, clear=True):
+            self.assertEqual(integrations.get_hotel_config()[:2], ('', ''))
+            self.assertEqual(integrations.get_transport_config()[:2], ('', ''))
+            with patch.dict('os.environ', {'HOTEL_API_URL':integrations.DEFAULT_HOTEL_API_URL,
+                                           'TRANSPORT_API_URL':integrations.DEFAULT_TRANSPORT_API_URL,
+                                           'HOTEL_API_KEY':'synthetic', 'TRANSPORT_API_KEY':'synthetic'}):
+                self.assertEqual(integrations.get_hotel_config()[:2], ('', ''))
+                self.assertEqual(integrations.get_transport_config()[:2], ('', ''))
+
+    def test_staging_guard_rejects_outbound_sync_and_whitespace_flag(self):
+        env = {'VERCEL_ENV':'production','WISATA_STAGING_ONLY':'true',
+               'SECRET_KEY':'s'*32,'INTEROP_OFFER_SIGNING_KEY':'k'*32,
+               'PARTNER_KEYS':'itinerary:'+('i'*32)+',hotel:'+('h'*32)+',transport:'+('t'*32)}
+        with patch.object(app,'IS_VERCEL',True), patch.dict('os.environ',env,clear=True), \
+             patch.object(app.db_turso,'TURSO_DATABASE_URL',app.STAGING_DATABASE), \
+             patch.object(app.db_turso,'TURSO_AUTH_TOKEN','synthetic-test-only'):
+            app.verify_vercel_target()
+            for flag in ('ADDON_ENABLED','CATALOG_EVENT_SYNC_ENABLED'):
+                with self.subTest(flag=flag), patch.dict('os.environ',{flag:' true '}):
+                    with self.assertRaisesRegex(RuntimeError,'Outbound booking'):
+                        app.verify_vercel_target()
