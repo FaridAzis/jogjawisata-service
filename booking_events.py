@@ -329,6 +329,10 @@ def sync_peer(connection,peer):
     return _sync_stream(connection,peer,False)
 
 def _sync_stream(connection, peer, catalog):
+    # Provider acceptance must not contact any external peer, including the
+    # booking feed, which historically had no separate enable flag.
+    if bool(os.getenv('VERCEL')) and os.getenv('WISATA_STAGING_ONLY') == 'true':
+        return {'status':'disabled'}
     scope=os.getenv('BOOKING_EVENT_SCOPE','')
     origin = _ORIGINS.get(scope,{}).get(peer)
     token=os.getenv('BOOKING_EVENT_'+peer.upper()+'_TOKEN','')

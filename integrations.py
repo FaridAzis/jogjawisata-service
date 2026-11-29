@@ -129,7 +129,15 @@ def http_get(base_url, path, params=None, api_key=None, timeout=5, use_cache=Tru
         logger.error(f"Upstream request failed for path {clean_path}: {type(e).__name__}")
         raise UpstreamError("Gagal menghubungi layanan hulu")
 
+def _provider_acceptance_only():
+    return bool(os.getenv('VERCEL')) and os.getenv('WISATA_STAGING_ONLY') == 'true'
+
+
 def get_hotel_config():
+    if _provider_acceptance_only():
+        # This isolated release serves inbound provider acceptance only.
+        # Never silently fall back to a production partner.
+        return '', '', os.getenv('HOTEL_SEARCH_PATH', '/api/v1/hotels').strip()
     if 'HOTEL_API_URL' in os.environ:
         url = os.environ.get('HOTEL_API_URL', '').strip()
     else:
@@ -166,6 +174,8 @@ def _is_testing():
         return False
 
 def get_transport_config():
+    if _provider_acceptance_only():
+        return '', '', os.getenv('TRANSPORT_SEARCH_PATH', DEFAULT_TRANSPORT_PATH).strip()
     if 'TRANSPORT_API_URL' in os.environ:
         url = os.environ.get('TRANSPORT_API_URL', '').strip()
     else:
