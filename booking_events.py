@@ -34,7 +34,7 @@ BEGIN
       OLD.visit_date,OLD.status,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 END"""
 
-_INBOX = "CREATE TABLE IF NOT EXISTS booking_event_inbox(\n    provider TEXT NOT NULL, sequence INTEGER NOT NULL, payload TEXT NOT NULL,\n    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    PRIMARY KEY(provider,sequence)\n)"
+_INBOX = "CREATE TABLE IF NOT EXISTS booking_event_inbox(\n    scope TEXT NOT NULL, provider TEXT NOT NULL, sequence INTEGER NOT NULL, payload TEXT NOT NULL,\n    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    PRIMARY KEY(scope,provider,sequence)\n)"
 
 def install(connection):
     # DDL and writes use the caller's transaction; never emit pre-commit.
@@ -98,7 +98,7 @@ def register(blueprint, database, staff_authorized=lambda: False):
     def booking_event_inbox():
         if not staff_authorized():
             return jsonify(code='UNAUTHORIZED', message='Staff required'), 401
-        rows = database().execute("SELECT payload FROM booking_event_inbox ORDER BY received_at DESC,provider,sequence DESC LIMIT 100").fetchall()
+        rows = database().execute("SELECT payload FROM booking_event_inbox WHERE scope=? ORDER BY received_at DESC,provider,sequence DESC LIMIT 100",(os.getenv("BOOKING_EVENT_SCOPE",""),)).fetchall()
         return jsonify(events=[json.loads(row['payload']) for row in rows])
 
     @blueprint.post('/admin/booking-events/sync')
@@ -153,7 +153,7 @@ def _clean_event(event, peer, after):
     for k in ('status','previousStatus','paymentState'):
         value=event.get(k)
         if value is None and k!='status': continue
-        if value not in ('recorded','contacted','confirmed','checked_in','checked_out','cancelled','unpaid','paid','refunded','pending','PENDING','PAID','CANCELLED','EXPIRED','REFUNDED','RESCHEDULE_PENDING'):
+        if value not in ('recorded','contacted','confirmed','checked_in','checked_out','cancelled','unpaid','paid','refunded','pending','PENDING','PAID','CANCELLED','EXPIRED','REFUNDED','RESCHEDULE_PENDING','PENDING_RESCHEDULE','RESCHEDULED'):
             raise ValueError('Invalid state')
         clean[k]=value
     stamp=event.get('occurredAt')
@@ -162,11 +162,12 @@ def _clean_event(event, peer, after):
     clean['occurredAt']=stamp
     return clean
 def sync_peer(connection, peer):
-    origin = _ORIGINS.get(os.getenv('BOOKING_EVENT_SCOPE',''),{}).get(peer)
+    scope=os.getenv('BOOKING_EVENT_SCOPE','')
+    origin = _ORIGINS.get(scope,{}).get(peer)
     token=os.getenv('BOOKING_EVENT_'+peer.upper()+'_TOKEN','')
     if not origin or not 32<=len(token)<=256 or any(c.isspace() for c in token):
         return {'status':'disabled'}
-    after=connection.execute("SELECT COALESCE(MAX(sequence),0) FROM booking_event_inbox WHERE provider=?",(peer,)).fetchone()[0]
+    after=connection.execute("SELECT COALESCE(MAX(sequence),0) FROM booking_event_inbox WHERE scope=? AND provider=?",(scope,peer)).fetchone()[0]
     page=_read_page(origin,token,after)
     events=page.get('events')
     if not isinstance(events,list) or len(events)>50 or type(page.get('hasMore')) is not bool:
@@ -181,8 +182,8 @@ def sync_peer(connection, peer):
         raise ValueError('Invalid next cursor')
     try:
         for event in normalized:
-            connection.execute("INSERT INTO booking_event_inbox(provider,sequence,payload) VALUES(?,?,?) ON CONFLICT(provider,sequence) DO NOTHING",
-                (peer,event['sequence'],json.dumps(event,separators=(',',':'))))
+            connection.execute("INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?) ON CONFLICT(scope,provider,sequence) DO NOTHING",
+                (scope,peer,event['sequence'],json.dumps(event,separators=(',',':'))))
         connection.commit()
     except Exception:
         connection.rollback()
