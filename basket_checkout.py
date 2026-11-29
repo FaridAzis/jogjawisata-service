@@ -31,6 +31,11 @@ SCHEMA = (
        voucher TEXT, payment_state TEXT, error_code TEXT,
        PRIMARY KEY(booking_code,item_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS basket_refunds (
+       booking_code TEXT NOT NULL, item_id TEXT NOT NULL, amount INTEGER NOT NULL,
+       refund_reference TEXT NOT NULL UNIQUE, verified_state TEXT NOT NULL, created_at TEXT NOT NULL,
+       PRIMARY KEY(booking_code,item_id)
+    )""",
 )
 
 def install(conn):
@@ -74,18 +79,36 @@ def _public_item(row):
             'settlementState':'allocated' if paid and row['state']=='CONFIRMED' else 'pending',
             **({'errorCode':row['error_code']} if row['error_code'] else {})}
 
+def refunds(conn,code):
+    return {r['item_id']:dict(r) for r in conn.execute('SELECT * FROM basket_refunds WHERE booking_code=?',(code,)).fetchall()}
+
 def result(conn,code):
     row=order(conn,code)
     if not row:
         old=addons.list_orders(conn,code)
         # A legacy CONFIRMED flag alone is not proof of payment or a complete basket.
         return {'status':'LEGACY_REVIEW' if old else 'NONE','order':None,'addons':[addons.public(x) for x in old]}
-    lines=[_public_item(x) for x in items(conn,code)]
+    recorded=refunds(conn,code)
+    lines=[]
+    for item in items(conn,code):
+        line=_public_item(item)
+        refund=recorded.get(item['item_id'])
+        line['refundState']='refunded' if refund else 'none'
+        line['refundEligible']=not refund and row['payment_state']=='paid' and not row['owner'] and item['state']=='CONFIRM_FAILED' and item['payment_state']=='unpaid'
+        if refund:
+            line['settlementState']='not_allocated'
+            line['refundAmount']=refund['amount']
+            line['refundReference']=refund['refund_reference']
+            line['voucher']=None
+        lines.append(line)
+    refunded=sum(x['amount'] for x in recorded.values())
     allocated=(row['ticket_total'] if row['payment_state']=='paid' else 0)+sum(x['totalPrice'] for x in lines if x['settlementState']=='allocated')
     return {'status':row['state'],'order':{'orderId':code,'currency':'IDR','simulation':True,
         'paymentState':row['payment_state'],'paymentReference':row['payment_reference'] if row['payment_state']=='paid' else None,
         'ticketTotal':row['ticket_total'],'totalPrice':row['total'],
-        'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated if row['payment_state']=='paid' else 0,
+        'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated-refunded if row['payment_state']=='paid' else 0,
+        'refundState':'partially_refunded' if recorded else 'none','refundedTotal':refunded,
+        'netPaidTotal':row['total']-refunded if row['payment_state']=='paid' else 0,
         'settlementState':'allocated' if row['state']=='CONFIRMED' else 'pending',
         'processing':bool(row['owner']),'recoveryAvailable':not row['owner'] or _stale(row)},'addons':lines}
 
@@ -333,9 +356,10 @@ def reconcile(conn,code,now):
     if not owner: return result(conn,code)
     row=order(conn,code)
     paid=row['payment_state']=='paid'
+    refunded=refunds(conn,code)
     for item in items(conn,code):
         state=item['state']; iid=item['item_id']
-        if state in ('CONFIRMED','RELEASED','HOLD_FAILED'): continue
+        if iid in refunded or state in ('CONFIRMED','RELEASED','HOLD_FAILED'): continue
         if not item['hold_id']:
             # NOT_STARTED is written before any send; legacy HOLD_PENDING is ambiguous.
             _item_update(conn,code,iid,owner,state='HOLD_FAILED' if state=='NOT_STARTED' and not paid else 'CONFIRM_UNKNOWN' if paid else 'HOLD_UNKNOWN',error_code='NOT_DISPATCHED' if state=='NOT_STARTED' and not paid else 'OUTCOME_UNKNOWN')
@@ -359,3 +383,60 @@ def reconcile(conn,code,now):
         state='REVIEW_REQUIRED' if all(x['state'] in ('RELEASED','HOLD_FAILED') for x in lines) else 'UNKNOWN_BEFORE_PAYMENT'
     _finish(conn,code,owner,state,now())
     return result(conn,code)
+
+
+def refund_unfulfilled(conn,code,requested,now):
+    """Local simulated refund of unallocated, authoritatively terminal unpaid lines.
+    Never cancels a confirmed service or claims a remote refund. All requested new
+    lines must pass fresh proof; the amount and reference come from our journal.
+    """
+    row=order(conn,code)
+    if not row or row['payment_state']!='paid':
+        return result(conn,code),'REFUND_NOT_ELIGIBLE'
+    by_id={x['item_id']:x for x in items(conn,code)}
+    recorded=refunds(conn,code)
+    if any(i not in by_id for i in requested):
+        return result(conn,code),'REFUND_NOT_ELIGIBLE'
+    new=[by_id[i] for i in requested if i not in recorded]
+    if not new: return result(conn,code),None
+    if row['owner'] or row['state'] not in ('PARTIAL','UNKNOWN'):
+        return result(conn,code),'REFUND_NOT_READY'
+    if any(x['state']!='CONFIRM_FAILED' or x['payment_state']!='unpaid' or not x['hold_id'] for x in new):
+        return result(conn,code),'REFUND_NOT_ELIGIBLE'
+    owner=_recover_claim(conn,code)
+    if not owner: return result(conn,code),'REFUND_NOT_READY'
+    # The pre-claim snapshot is not authoritative; re-read under exclusive claim.
+    recorded=refunds(conn,code)
+    by_id={x['item_id']:x for x in items(conn,code)}
+    new=[by_id[i] for i in requested if i not in recorded]
+    checked=[]
+    for item in new:
+        iid=item['item_id']
+        if item['state']!='CONFIRM_FAILED' or item['payment_state']!='unpaid' or not item['hold_id']:
+            _finish(conn,code,owner,row['state'],now())
+            return result(conn,code),'REFUND_NOT_ELIGIBLE'
+        try:
+            d=addons._call(item['provider'],'GET','/holds/'+item['hold_id'])
+            if (d.get('holdId')!=item['hold_id'] or d.get('provider')!=item['provider']
+                or d.get('externalRef')!=_ref(code,iid) or d.get('reservationState') not in ('cancelled','expired')
+                or d.get('paymentState')!='unpaid' or d.get('totalPrice')!=item['expected_total']):
+                raise addons.Unknown('refund proof unavailable')
+            checked.append((iid,item['expected_total'],d['reservationState']))
+        except (addons.Unknown,addons.Rejected):
+            _finish(conn,code,owner,row['state'],now())
+            return result(conn,code),'REFUND_PROOF_REQUIRED'
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        current=order(conn,code)
+        if not current or current['owner']!=owner or current['payment_state']!='paid':
+            raise ClaimLost('refund claim lost')
+        for iid,amount,state in checked:
+            conn.execute("""INSERT INTO basket_refunds(booking_code,item_id,amount,refund_reference,verified_state,created_at)
+                VALUES(?,?,?,?,?,?)""",(code,iid,amount,'REF_'+_hash(code,iid)[:32],state,now()))
+        cur=conn.execute("UPDATE basket_orders SET owner=NULL,state=?,updated_at=? WHERE booking_code=? AND owner=?",(row['state'],now(),code,owner))
+        if cur.rowcount!=1: raise ClaimLost('refund claim lost')
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return result(conn,code),None

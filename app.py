@@ -646,7 +646,8 @@ def destination_hotels(id):
 # ── Pemesanan ───────────────────────────────────────────────────────────────────
 def booking(row):
     b = dict(row); v = date.fromisoformat(b['visit_date']); days = (v - date.today()).days
-    b['refundable_percent'] = refund_percent(days) if b['status'] == 'PAID' else 0
+    b['basketLinked']=basket_checkout.linked(db(),b['code'])
+    b['refundable_percent'] = refund_percent(days) if b['status'] == 'PAID' and not b['basketLinked'] else 0
     b['destination'] = db().execute('SELECT name, region FROM destinations WHERE id=?', (b['destination_id'],)).fetchone()
     b['destination'] = dict(b['destination']) if b['destination'] else None
     if 'source' not in b or b['source'] is None:
@@ -871,6 +872,19 @@ def reconcile_basket(code):
     if not r: return err('Booking tidak ditemukan',404)
     if not can_modify_booking(r): return err('Akses ditolak',403)
     return jsonify({'code':code, **basket_checkout.reconcile(db(),code,now_iso)})
+
+@api_bp.post('/bookings/<code>/addons/refund')
+def refund_unfulfilled_addons(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    b=request.get_json(silent=True)
+    requested=b.get('itemIds') if isinstance(b,dict) else None
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not isinstance(i,str) or not re.fullmatch(r'[0-9a-f]{32}',i) for i in requested) or len(set(requested))!=len(requested) or b.get('consent') is not True:
+        return err('Pilih layanan gagal dan konfirmasi refund simulasi',400,'INVALID_REFUND_REQUEST')
+    out,error=basket_checkout.refund_unfulfilled(db(),code,requested,now_iso)
+    if error: return jsonify({**out,'code':error,'message':'Refund belum dapat dicatat. Status gagal dan belum dibayar harus diverifikasi oleh provider.'}),409
+    return jsonify(out)
 
 @api_bp.post('/bookings/<code>/checkout')
 def checkout_basket(code):

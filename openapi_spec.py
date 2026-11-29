@@ -706,6 +706,74 @@ def get_openapi_spec():
                     }
                 }
             },
+            "/api/v1/bookings/{code}/addons/refund": {
+                "post": {
+                    "tags": [
+                        "Bookings"
+                    ],
+                    "summary": "Record a local simulated refund for verified unfulfilled unpaid add-ons only",
+                    "security": [
+                        {
+                            "userToken": []
+                        }
+                    ],
+                    "parameters": [
+                        {
+                            "name": "code",
+                            "in": "path",
+                            "required": True,
+                            "schema": {
+                                "type": "string"
+                            }
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": [
+                                        "itemIds",
+                                        "consent"
+                                    ],
+                                    "properties": {
+                                        "itemIds": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "maxItems": 6,
+                                            "items": {
+                                                "type": "string",
+                                                "pattern": "^[0-9a-f]{32}$"
+                                            }
+                                        },
+                                        "consent": {
+                                            "type": "boolean",
+                                            "enum": [
+                                                True
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Persisted simulated refund or idempotent replay; no provider mutations"
+                        },
+                        "400": {
+                            "description": "Invalid item selection or missing consent"
+                        },
+                        "403": {
+                            "description": "Not authorized"
+                        },
+                        "409": {
+                            "description": "Refund not eligible, processing, or fresh provider proof unavailable"
+                        }
+                    }
+                }
+            },
             "/api/v1/bookings/{code}/cancel": {
                 "post": {
                     "tags": ["Bookings"],

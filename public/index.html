@@ -4296,13 +4296,20 @@
                     const st = a.state === 'CONFIRMED' && a.paymentState !== 'paid' ? ['basket-state-warn', 'Reservasi terkonfirmasi; pembayaran belum terverifikasi'] : (ADDON_STATE[a.state] || ['basket-state-warn', a.state]);
                     const why = a.errorCode ? ` (${ADDON_REASON[a.errorCode] || a.errorCode})` : '';
                     const v = a.voucher && a.voucher.code ? `<div style="font-size:0.78rem;color:var(--text-3)">Kode voucher: <strong style="font-family:monospace">${esc(a.voucher.code)}</strong>${a.paymentState === 'paid' ? ' · dibayar (simulasi)' : ''}</div>` : '';
-                    return `<div class="basket-result-row"><div><div style="font-weight:700">${BASKET_LABEL[a.provider] ? BASKET_LABEL[a.provider].icon + ' ' + BASKET_LABEL[a.provider].name : esc(a.provider)}</div>${v}</div>
+                    return `<div class="basket-result-row"><div><div style="font-weight:700">${BASKET_LABEL[a.provider] ? BASKET_LABEL[a.provider].icon + ' ' + BASKET_LABEL[a.provider].name : esc(a.provider)}</div>${v}${a.refundState==='refunded' ? `<div class="basket-note">Refund simulasi: ${fmt(a.refundAmount)} · ${esc(a.refundReference)}</div>` : ''}</div>
                       <div style="text-align:right"><div class="${st[0]}">${st[1]}${esc(why)}</div><div style="font-size:0.78rem;color:var(--text-3)">${fmt(a.totalPrice)}</div></div></div>`;
                 }).join('');
                 const bad = r.status !== 'CONFIRMED' || r.addons.some(a => a.state !== 'CONFIRMED' || a.paymentState !== 'paid');
-                const invoice = r.order ? `<div class="price-summary"><div class="price-row"><span>Pesanan induk</span><span>${esc(r.order.orderId)}</span></div><div class="price-row"><span>Status pesanan</span><span>${esc(r.status)}</span></div><div class="price-row"><span>Pembayaran simulasi</span><span>${esc(r.order.paymentState)}</span></div><div class="price-row"><span>Total keranjang</span><span>${fmt(r.order.totalPrice)}</span></div><div class="price-row"><span>Alokasi terverifikasi</span><span>${fmt(r.order.allocatedTotal)}</span></div><div class="price-row"><span>Alokasi menunggu</span><span>${fmt(r.order.pendingAllocation)}</span></div></div>` : '';
-                el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${invoice}${rows}${bad && r.order && r.order.paymentState === 'paid' && r.order.recoveryAvailable ? '<button type="button" class="btn btn-ghost btn-sm" id="reconcileBasket">Periksa status provider</button>' : ''}
+                const invoice = r.order ? `<div class="price-summary"><div class="price-row"><span>Pesanan induk</span><span>${esc(r.order.orderId)}</span></div><div class="price-row"><span>Status pesanan</span><span>${esc(r.status)}</span></div><div class="price-row"><span>Pembayaran simulasi</span><span>${esc(r.order.paymentState)}</span></div><div class="price-row"><span>Total keranjang</span><span>${fmt(r.order.totalPrice)}</span></div><div class="price-row"><span>Alokasi terverifikasi</span><span>${fmt(r.order.allocatedTotal)}</span></div><div class="price-row"><span>Alokasi menunggu</span><span>${fmt(r.order.pendingAllocation)}</span></div><div class="price-row"><span>Refund simulasi</span><span>${fmt(r.order.refundedTotal||0)}</span></div><div class="price-row"><span>Pembayaran bersih</span><span>${fmt(r.order.netPaidTotal??r.order.totalPrice)}</span></div></div>` : '';
+                el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${invoice}${rows}${bad && r.order && r.order.recoveryAvailable && r.status!=='REVIEW_REQUIRED' ? '<button type="button" class="btn btn-ghost btn-sm" id="reconcileBasket">Periksa status provider</button>' : ''}
                   ${bad ? '<div class="basket-note" style="margin-top:0.5rem">Satu atau lebih layanan belum selesai. Jangan bayar ulang. Periksa status atau hubungi layanan pelanggan.</div>' : ''}</div>`;
+                const eligible=r.addons.filter(a=>a.refundEligible);
+                if(eligible.length){
+                    const section=document.createElement('div'); section.className='basket-note';
+                    section.innerHTML=`<label><input type="checkbox" id="refundUnfulfilledConsent"> Saya setuju mencatat refund simulasi untuk layanan gagal senilai ${fmt(eligible.reduce((n,a)=>n+a.totalPrice,0))}. Tiket dan layanan terkonfirmasi tetap berlaku.</label><br><button type="button" id="refundUnfulfilledBtn" class="btn btn-ghost btn-sm">Refund layanan gagal</button>`;
+                    el.appendChild(section);
+                    section.querySelector('#refundUnfulfilledBtn').onclick=async()=>{ const btn=section.querySelector('#refundUnfulfilledBtn'); if(!section.querySelector('#refundUnfulfilledConsent').checked){toast('Konfirmasi refund simulasi terlebih dahulu.','info');return;} btn.disabled=true;try{await api(`/bookings/${encodeURIComponent(code)}/addons/refund`,{method:'POST',body:JSON.stringify({itemIds:eligible.map(a=>a.itemId),consent:true})});await loadAddonResult(code);}catch(e){toast(e.data?.message||e.message,'error');btn.disabled=false;} };
+                }
                 const retry = document.getElementById('reconcileBasket');
                 if (retry) retry.addEventListener('click', async () => { retry.disabled=true; try { await api(`/bookings/${encodeURIComponent(code)}/addons/reconcile`, {method:'POST'}); await loadAddonResult(code); } catch(e) { toast('Status belum dapat diperiksa.', 'error'); retry.disabled=false; } });
             } catch (e) { el.textContent = 'Status add-on belum dapat dimuat. Muat ulang untuk memeriksa status.'; }
@@ -4350,9 +4357,11 @@
     <div style="text-align:center;padding:2rem 0">
       <div style="font-size:3rem;margin-bottom:1rem">⏰</div>
       <h2 class="h2" style="margin-bottom:0.5rem">Waktu Pembayaran Habis</h2>
-      <p style="color:var(--text-3);margin-bottom:1.5rem">Silakan buat pesanan baru.</p>
+      <p style="color:var(--text-3);margin-bottom:1.5rem">${b.basketLinked?'Periksa status keranjang sebelum membuat pesanan baru.':'Silakan buat pesanan baru.'}</p>
+      ${b.basketLinked?'<div id="addonResult" style="text-align:left"></div>':''}
       <button class="btn btn-primary" onclick="location.hash='#/pesanan'">Kembali ke Pesanan Saya</button>
     </div>`;
+                if(b.basketLinked)loadAddonResult(b.code);
                 return;
             }
             const isDiff = b.status === 'PAID' && b.pending_visit_date;
@@ -4538,9 +4547,9 @@
             const photo = (b.destination?.name ? `/static/img/${b.destination_id || 1}-1.jpg` : '/static/img/1-1.jpg');
             let badge, actions = '';
             if (b.status === 'PAID' && !b.pending_visit_date) {
-                badge = '<span class="badge badge-paid">✓ Lunas</span>';
+                badge = b.basketLinked ? '<span class="badge badge-paid">✓ Tiket lunas · cek layanan</span>' : '<span class="badge badge-paid">✓ Lunas</span>';
                 const pct = b.refundable_percent;
-                actions = `
+                actions = b.basketLinked ? `<button class="btn btn-primary btn-sm" onclick="location.hash='#/bayar/${esc(b.code)}'">Detail pesanan & voucher</button>` : `
           <button class="btn btn-ghost btn-sm" onclick="showChangeModal('${esc(b.code)}', ${b.destination_id})">📅 Ubah tanggal</button>
           <button class="btn btn-sm" style="background:#fef3c7;color:#92400e" onclick="showRefundModal('${esc(b.code)}', ${b.total}, ${pct})">${pct}% Refund</button>`;
             } else if (b.status === 'PAID' && b.pending_visit_date) {
@@ -4554,7 +4563,7 @@
                 actions = `<span style="font-size:0.78rem;color:var(--text-3)">Refund: ${fmt(b.refund_amount)}</span>`;
             } else {
                 badge = '<span class="badge" style="background:#fee2e2;color:#b91c1c">⏰ Kedaluwarsa</span>';
-                actions = '';
+                actions = b.basketLinked ? `<button class="btn btn-ghost btn-sm" onclick="location.hash='#/bayar/${esc(b.code)}'">Periksa status keranjang</button>` : '';
             }
             return `
     <div class="ticket-card" id="tc-${esc(b.code)}">

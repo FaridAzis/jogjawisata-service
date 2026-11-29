@@ -418,6 +418,55 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(self.status(code),'PENDING')
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/cancel',headers=self.auth).status_code,200)
 
+    def test_21_refund_only_verified_unfulfilled_line_and_preserve_other_vouchers(self):
+        self.fake.confirm_fail['transport']=(409,'HOLD_EXPIRED')
+        code=self.booking()
+        first=self.checkout(code).json
+        self.assertEqual(first['status'],'PARTIAL')
+        line=next(x for x in first['addons'] if x['provider']=='transport')
+        hotel=next(x for x in first['addons'] if x['provider']=='hotel')
+        path=f'/api/v1/bookings/{code}/addons/refund'
+        payload={'itemIds':[line['itemId']],'consent':True}
+        self.assertEqual(C.post(path,json=payload,headers=self.auth).status_code,409)
+        self.fake.holds[line['holdId']]['reservationState']='expired'
+        proof=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth).json
+        self.assertTrue(next(x for x in proof['addons'] if x['provider']=='transport')['refundEligible'])
+        self.assertEqual(C.post(path,json={'itemIds':[hotel['itemId']],'consent':True},headers=self.auth).status_code,409)
+        count=len(self.fake.calls)
+        out=C.post(path,json=payload,headers=self.auth)
+        self.assertEqual(out.status_code,200,out.get_data(as_text=True))
+        order=out.json['order']
+        self.assertEqual(order['refundState'],'partially_refunded')
+        self.assertEqual(order['refundedTotal'],self.fake.price['transport'])
+        self.assertEqual(order['totalPrice'],order['allocatedTotal']+order['pendingAllocation']+order['refundedTotal'])
+        self.assertEqual(order['netPaidTotal'],order['allocatedTotal'])
+        self.assertTrue(next(x for x in out.json['addons'] if x['provider']=='hotel')['voucher'])
+        self.assertEqual(self.status(code),'PAID')
+        self.assertTrue(all(x[1]=='GET' for x in self.fake.calls[count:]))
+        count=len(self.fake.calls)
+        self.assertEqual(C.post(path,json=payload,headers=self.auth).json,out.json)
+        self.assertEqual(len(self.fake.calls),count)
+        self.assertEqual(C.post(f'/api/v1/bookings/{code}/refund',json={},headers=self.auth).status_code,409)
+        self.assertEqual(C.get(f'/api/v1/bookings/{code}',headers=self.auth).json['refundable_percent'],0)
+
+    def test_22_refund_requires_fresh_proof_and_never_changes_provider(self):
+        self.fake.confirm_fail['hotel']=(409,'HOLD_EXPIRED')
+        code=self.booking()
+        first=self.checkout(code,providers=('hotel',)).json
+        line=first['addons'][0]
+        h=self.fake.holds[line['holdId']]
+        h['reservationState']='expired'
+        C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth)
+        h['paymentState']='paid'
+        path=f'/api/v1/bookings/{code}/addons/refund'
+        count=len(self.fake.calls)
+        denied=C.post(path,json={'itemIds':[line['itemId']],'consent':True},headers=self.auth)
+        self.assertEqual(denied.status_code,409)
+        self.assertEqual(denied.json['order']['refundedTotal'],0)
+        self.assertTrue(all(x[1]=='GET' for x in self.fake.calls[count:]))
+        self.assertEqual(C.post(path,json={'itemIds':[line['itemId']],'consent':False},headers=self.auth).status_code,400)
+        self.assertEqual(C.post(path,json={'itemIds':['x']*2,'consent':True},headers=self.auth).status_code,400)
+
     def test_12_other_users_cannot_checkout(self):
         code = self.booking()
         r = C.post(f'/api/v1/bookings/{code}/checkout', json={'payment': {'method': 'qris'}, 'addons': []})
