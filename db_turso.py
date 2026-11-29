@@ -287,6 +287,10 @@ def _read_value(v):
     if t == 'blob': return base64.b64decode(v['base64'])
     raise RuntimeError('Unexpected SQL value')
 
+class _TursoBeginBusy(sqlite3.OperationalError):
+    """Explicit SQLite lock contention; never a transport or unknown-outcome error."""
+
+
 class HttpConnection:
     """Minimal DB-API wrapper for the documented Turso /v2/pipeline API.
 
@@ -345,6 +349,8 @@ class HttpConnection:
                 err = item.get('error') or {}
                 code = err.get('code', '')
                 if not isinstance(code, str) or not code.replace('_','').isalnum(): code = 'SQL_ERROR'
+                if code in ('SQLITE_BUSY', 'SQLITE_BUSY_RECOVERY', 'SQLITE_BUSY_SNAPSHOT', 'SQLITE_BUSY_TIMEOUT'):
+                    raise _TursoBeginBusy('Turso SQL error: '+code)
                 if 'CONSTRAINT' in code:
                     raise sqlite3.IntegrityError('Turso SQL constraint: '+code)
                 raise sqlite3.OperationalError('Turso SQL error: '+code)
@@ -361,14 +367,25 @@ class HttpConnection:
 
     def _begin(self, sql='BEGIN IMMEDIATE'):
         if self._active: raise sqlite3.OperationalError('Transaction already active')
-        try:
-            self._pipeline([self._stmt(sql)])
-            self._active = True
-        except Exception:
-            if self._baton and not self._failed:
-                try: self._pipeline([], closing=True)
-                except Exception: pass
-            raise
+        # Retry only an explicitly rejected BEGIN, before any mutation.
+        # Never retry writes, COMMIT, ambiguous network failures or failed cleanup.
+        delays = (0.05, 0.1, 0.2, 0.4, 0.8)
+        for attempt in range(len(delays) + 1):
+            try:
+                self._pipeline([self._stmt(sql)])
+                self._active = True
+                return
+            except Exception as exc:
+                clean = not self._failed
+                if self._baton and clean:
+                    try:
+                        self._pipeline([], closing=True)
+                    except Exception:
+                        clean = False
+                if (not isinstance(exc, _TursoBeginBusy) or not clean or
+                        self._failed or self._baton is not None or attempt == len(delays)):
+                    raise
+                time.sleep(delays[attempt])
 
     def execute(self, sql, params=()):
         command = sql.strip().rstrip(';').upper()
