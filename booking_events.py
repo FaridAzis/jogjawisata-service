@@ -5,6 +5,10 @@ The feed is off unless separate BOOKING_EVENT_FEED_KEYS credentials are configur
 """
 import hmac
 import os
+import json
+import re
+import urllib.request
+from datetime import date
 from flask import jsonify, request
 
 _TABLE = """CREATE TABLE IF NOT EXISTS booking_event_outbox(
@@ -30,9 +34,11 @@ BEGIN
       OLD.visit_date,OLD.status,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 END"""
 
+_INBOX = "CREATE TABLE IF NOT EXISTS booking_event_inbox(\n    provider TEXT NOT NULL, sequence INTEGER NOT NULL, payload TEXT NOT NULL,\n    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    PRIMARY KEY(provider,sequence)\n)"
+
 def install(connection):
     # DDL and writes use the caller's transaction; never emit pre-commit.
-    for statement in (_TABLE, _INSERT, _UPDATE):
+    for statement in (_TABLE, _INSERT, _UPDATE, _INBOX):
         connection.execute(statement)
 
 def _authorized():
@@ -54,7 +60,7 @@ def _authorized():
         return False
     return any(hmac.compare_digest(token, key) for key in keys.values())
 
-def register(blueprint, database):
+def register(blueprint, database, staff_authorized=lambda: False):
     @blueprint.get('/interop/booking-events')
     def booking_event_feed():
         if not _authorized():
@@ -62,7 +68,7 @@ def register(blueprint, database):
         try:
             after = int(request.args.get('after', '0'))
             limit = int(request.args.get('limit', '50'))
-            if not 0 <= after <= 9223372036854775807 or not 1 <= limit <= 100:
+            if not 0 <= after <= 9007199254740991 or not 1 <= limit <= 100:
                 raise ValueError()
         except (TypeError, ValueError):
             return jsonify(code='INVALID_CURSOR', message='Invalid event cursor or page size'), 400
@@ -87,3 +93,98 @@ def register(blueprint, database):
         response = jsonify(events=events, nextCursor=events[-1]['sequence'] if events else after, hasMore=len(rows)>limit)
         response.headers['Cache-Control'] = 'no-store'
         return response
+
+    @blueprint.get('/admin/booking-events')
+    def booking_event_inbox():
+        if not staff_authorized():
+            return jsonify(code='UNAUTHORIZED', message='Staff required'), 401
+        rows = database().execute("SELECT payload FROM booking_event_inbox ORDER BY received_at DESC,provider,sequence DESC LIMIT 100").fetchall()
+        return jsonify(events=[json.loads(row['payload']) for row in rows])
+
+    @blueprint.post('/admin/booking-events/sync')
+    def booking_event_sync():
+        if not staff_authorized():
+            return jsonify(code='UNAUTHORIZED', message='Staff required'), 401
+        results = {}
+        for peer in ('hotel', 'transport'):
+            try:
+                results[peer] = sync_peer(database(), peer)
+            except Exception:
+                database().rollback()
+                results[peer] = {'status': 'unavailable'}
+        return jsonify(peers=results)
+
+_ORIGINS = {
+    'staging': {'hotel':'https://jogjastay-interop-02.jogjawisata.workers.dev','transport':'https://jogjatrans-interop-02.jogjawisata.workers.dev'},
+    'production': {'hotel':'https://jogjastay-hotel-service.jogjawisata.workers.dev','transport':'https://jogjatrans-service.jogjawisata.workers.dev'}
+}
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+def _read_page(origin, token, after):
+    req = urllib.request.Request(origin+'/api/v1/interop/booking-events?limit=50&after='+str(after),
+        headers={'Authorization':'Bearer '+token,'Accept':'application/json'})
+    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=10) as response:
+        raw = response.read(128001)
+        if response.status != 200 or len(raw)>128000:
+            raise ValueError('Unexpected event page')
+        return json.loads(raw)
+def _clean_event(event, peer, after):
+    seq = event.get('sequence')
+    if type(seq) is not int or not after < seq <= 9007199254740991:
+        raise ValueError('Invalid sequence')
+    if event.get('provider')!=peer or event.get('eventId')!=peer+':'+str(seq):
+        raise ValueError('Invalid identity')
+    if event.get('type') not in ('booking.created','booking.changed'):
+        raise ValueError('Invalid event type')
+    resource = event.get('resourceId')
+    if not isinstance(resource,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',resource):
+        raise ValueError('Invalid resource')
+    quantity = event.get('quantity')
+    if type(quantity) is not int or not 1<=quantity<=10000:
+        raise ValueError('Invalid quantity')
+    clean = {k:event[k] for k in ('eventId','sequence','provider','type','resourceId','quantity')}
+    for k in ('visitDate','endDate','previousDate'):
+        value=event.get(k)
+        if value is None and k!='visitDate': continue
+        if not isinstance(value,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',value): raise ValueError('Invalid date')
+        date.fromisoformat(value)
+        clean[k]=value
+    for k in ('status','previousStatus','paymentState'):
+        value=event.get(k)
+        if value is None and k!='status': continue
+        if value not in ('recorded','contacted','confirmed','checked_in','checked_out','cancelled','unpaid','paid','refunded','pending','PENDING','PAID','CANCELLED','EXPIRED','REFUNDED','RESCHEDULE_PENDING'):
+            raise ValueError('Invalid state')
+        clean[k]=value
+    stamp=event.get('occurredAt')
+    if not isinstance(stamp,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z',stamp):
+        raise ValueError('Invalid timestamp')
+    clean['occurredAt']=stamp
+    return clean
+def sync_peer(connection, peer):
+    origin = _ORIGINS.get(os.getenv('BOOKING_EVENT_SCOPE',''),{}).get(peer)
+    token=os.getenv('BOOKING_EVENT_'+peer.upper()+'_TOKEN','')
+    if not origin or not 32<=len(token)<=256 or any(c.isspace() for c in token):
+        return {'status':'disabled'}
+    after=connection.execute("SELECT COALESCE(MAX(sequence),0) FROM booking_event_inbox WHERE provider=?",(peer,)).fetchone()[0]
+    page=_read_page(origin,token,after)
+    events=page.get('events')
+    if not isinstance(events,list) or len(events)>50 or type(page.get('hasMore')) is not bool:
+        raise ValueError('Invalid page')
+    normalized=[]
+    cursor=after
+    for event in events:
+        clean=_clean_event(event,peer,cursor)
+        normalized.append(clean)
+        cursor=clean['sequence']
+    if type(page.get('nextCursor')) is not int or page['nextCursor']!=cursor or (page['hasMore'] and not events):
+        raise ValueError('Invalid next cursor')
+    try:
+        for event in normalized:
+            connection.execute("INSERT INTO booking_event_inbox(provider,sequence,payload) VALUES(?,?,?) ON CONFLICT(provider,sequence) DO NOTHING",
+                (peer,event['sequence'],json.dumps(event,separators=(',',':'))))
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    return {'status':'ok','received':len(normalized),'nextCursor':cursor,'hasMore':page['hasMore']}

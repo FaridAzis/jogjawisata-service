@@ -15,7 +15,7 @@ class TestBookingEventFeed(unittest.TestCase):
         self.conn.commit()
         app = Flask(__name__)
         bp = Blueprint('events', __name__)
-        booking_events.register(bp, lambda: self.conn)
+        booking_events.register(bp, lambda: self.conn, lambda: booking_events.request.headers.get('X-Test-Staff')=='yes')
         app.register_blueprint(bp, url_prefix='/api/v1')
         self.client = app.test_client()
         self.token = 'local-event-fixture-only-hotel-123456789'
@@ -61,3 +61,24 @@ class TestBookingEventFeed(unittest.TestCase):
         self.assertNotEqual(first['events'][0]['eventId'],second['events'][0]['eventId'])
         with patch.dict(os.environ, {'BOOKING_EVENT_FEED_KEYS':''}):
             self.assertEqual(self.feed().status_code,401)
+
+    def test_inbox_peer_sync_replay_and_failed_page(self):
+        event={'eventId':'hotel:1','sequence':1,'provider':'hotel','type':'booking.created','resourceId':'R1',
+               'visitDate':'2027-01-01','endDate':'2027-01-03','quantity':1,'status':'confirmed',
+               'occurredAt':'2026-11-29T06:00:00.000Z','customerName':'Must not be retained'}
+        page={'events':[event],'nextCursor':1,'hasMore':False}
+        self.assertEqual(self.client.get('/api/v1/admin/booking-events').status_code,401)
+        staff={'X-Test-Staff':'yes'}
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_HOTEL_TOKEN':self.token,'BOOKING_EVENT_TRANSPORT_TOKEN':''}):
+            with patch.object(booking_events,'_read_page',return_value=page) as fetch:
+                result=self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json
+                self.assertEqual(result['peers']['hotel']['status'],'ok')
+                self.assertEqual(fetch.call_args.args[0],booking_events._ORIGINS['staging']['hotel'])
+            with patch.object(booking_events,'_read_page',return_value={'events':[],'nextCursor':1,'hasMore':False}):
+                self.assertEqual(self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json['peers']['hotel']['status'],'ok')
+            with patch.object(booking_events,'_read_page',return_value={'events':[{**event,'sequence':2,'eventId':'transport:2'}],'nextCursor':2,'hasMore':False}):
+                self.assertEqual(self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json['peers']['hotel']['status'],'unavailable')
+        data=self.client.get('/api/v1/admin/booking-events',headers=staff).json
+        self.assertEqual(len(data['events']),1)
+        self.assertNotIn('Must not be retained',str(data))
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)

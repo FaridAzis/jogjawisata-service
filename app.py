@@ -1426,7 +1426,7 @@ def production_safety():
             return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
     return None
 
-booking_events.register(api_bp, db)
+booking_events.register(api_bp, db, admin_only)
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 
