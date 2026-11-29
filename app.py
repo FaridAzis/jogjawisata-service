@@ -3,6 +3,7 @@ import hashlib, hmac, json, os, random, re, sqlite3, string, time, uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import webhooks
+import booking_events
 import integrations
 import db_turso
 
@@ -122,6 +123,7 @@ def init():
             c.execute("ALTER TABLE bookings ADD COLUMN offer_id TEXT")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_source_external_ref ON bookings(source, external_ref) WHERE external_ref IS NOT NULL")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
+        booking_events.install(c)
         # Keep migration and seed in the same transaction.
         # Isi data awal (idempotent: hanya jika tabel kosong)
         if not c.execute('SELECT 1 FROM regions').fetchone():
@@ -1424,6 +1426,7 @@ def production_safety():
             return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
     return None
 
+booking_events.register(api_bp, db)
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 
