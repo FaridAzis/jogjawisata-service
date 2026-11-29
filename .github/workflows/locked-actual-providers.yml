@@ -1,0 +1,86 @@
+name: Locked checkout - actual local providers
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  saga:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wisata
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FaridAzis/jogjastay-hotel-service
+          ref: 43c498acd7a415a52acdd49a4cd2e9014275c82e
+          path: hotel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FaridAzis/jogjatrans-service
+          ref: 2e99111dd8b265547733ba9d370eaa45d1a13318
+          path: transport
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install local test dependencies
+        run: |
+          pip install -r wisata/requirements.txt
+          (cd hotel && npm ci --no-audit --no-fund)
+          (cd transport && npm install --no-audit --no-fund && cargo install worker-build --version 0.8.7 --locked && worker-build --release)
+      - name: Start all actual provider implementations on loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          STATE=$(mktemp -d)
+          PIDS=()
+          cleanup() {
+            for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+            rm -rf "$STATE"
+          }
+          trap cleanup EXIT
+          export QA_TOKEN=local-saga-fixture-only-partner-0123456789
+          export QA_OTHER=local-saga-fixture-only-other-0123456789
+          export QA_EVENT=local-event-fixture-wisata-only-123456789
+          SIGNING=local-saga-signing-fixture-only-0123456789
+          cd "$ROOT/hotel"
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const cfg=JSON.parse(fs.readFileSync('wrangler.jsonc','utf8'));
+          delete cfg.services; delete cfg.vars;
+          fs.writeFileSync('.wrangler-saga.jsonc',JSON.stringify(cfg));
+          JS
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/schema.sql
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/seed.sql
+          HASH=$(printf %s "$QA_TOKEN" | sha256sum | cut -d' ' -f1)
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-wisata','$HASH','local');"
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
+          PIDS+=($!)
+          cd "$ROOT/transport"
+          sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
+          npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/schema.sql
+          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/transport.log" 2>&1 &
+          PIDS+=($!)
+          for port in 8781 8782; do
+            READY=0
+            for i in $(seq 1 120); do
+              if curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1; then READY=1; break; fi
+              sleep 1
+            done
+            if [ "$READY" -ne 1 ]; then cat "$STATE/"*.log; exit 1; fi
+          done
+          cd "$ROOT/wisata"
+          DB_PATH="$STATE/wisata.sqlite" python -m ops.verify_actual_locked_providers

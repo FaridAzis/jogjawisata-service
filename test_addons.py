@@ -467,6 +467,19 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(C.post(path,json={'itemIds':[line['itemId']],'consent':False},headers=self.auth).status_code,400)
         self.assertEqual(C.post(path,json={'itemIds':['x']*2,'consent':True},headers=self.auth).status_code,400)
 
+    def test_23_transport_regionless_offer_is_labeled_not_geographically_verified(self):
+        original=self.fake.http
+        def regionless(method,url,headers,body,timeout):
+            status,data=original(method,url,headers,body,timeout)
+            if '/offers?' in url:
+                data['offers'][0]['regionId']=None
+            return status,data
+        with mock.patch.object(addons,'_http',regionless):
+            transport=addons.recommend(VISIT,'kabupaten-sleman','transport')
+            self.assertEqual(len(transport),1)
+            self.assertFalse(transport[0]['locationVerified'])
+            self.assertEqual(addons.recommend(VISIT,'kabupaten-sleman','hotel'),[])
+
     def test_12_other_users_cannot_checkout(self):
         code = self.booking()
         r = C.post(f'/api/v1/bookings/{code}/checkout', json={'payment': {'method': 'qris'}, 'addons': []})

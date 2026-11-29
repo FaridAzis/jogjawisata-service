@@ -147,8 +147,10 @@ def recommend(visit_date, region_slug, provider, quantity=1):
     if d.get('provider') != provider or not isinstance(d.get('offers'),list):
         raise Unknown('invalid offers')
     for o in d['offers']:
-        if isinstance(o,dict) and o.get('provider')==provider and isinstance(o.get('offerId'),str) and 0<len(o['offerId'])<=400 and o.get('regionId') == 'diy:' + region_slug and o.get('available') is True and type(o.get('totalPrice')) is int and 0<=o['totalPrice']<=1000000000:
-            out.append({k: o.get(k) for k in ('offerId', 'provider', 'resourceId', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')})
+        if isinstance(o,dict) and o.get('provider')==provider and isinstance(o.get('offerId'),str) and 0<len(o['offerId'])<=400 and (o.get('regionId') == 'diy:' + region_slug or (provider=='transport' and 'regionId' in o and o['regionId'] is None)) and o.get('available') is True and type(o.get('totalPrice')) is int and 0<=o['totalPrice']<=1000000000:
+            item={k: o.get(k) for k in ('offerId', 'provider', 'resourceId', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')}
+            item['locationVerified']=o.get('regionId')=='diy:'+region_slug
+            out.append(item)
     return out
 
 

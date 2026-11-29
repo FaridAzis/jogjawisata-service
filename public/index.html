@@ -4238,7 +4238,7 @@
                 const items = _basket.offers[p].map((o, i) => `
               <button type="button" class="basket-offer ${sel.includes(i) ? 'selected' : ''}" onclick="pickBasket('${p}',${i})" aria-pressed="${sel.includes(i)}">
                 ${basketImg(o)}
-                <span style="flex:1;min-width:0"><span class="basket-offer-name">${esc(o.name)}</span><br><span class="basket-offer-price">${fmt(o.totalPrice)}</span></span>
+                <span style="flex:1;min-width:0"><span class="basket-offer-name">${esc(o.name)}</span><br><span class="basket-offer-price">${fmt(o.totalPrice)}</span>${o.locationVerified===false?'<br><small>Wilayah layanan belum dikonfirmasi</small>':''}</span>
                 <span style="font-size:1.1rem">${sel.includes(i) ? '✓' : '+'}</span>
               </button>`).join('');
                 return `<div class="basket-group"><div class="basket-group-head"><span>${L.icon} ${L.name}</span>${sel.length > 0 ? `<button type="button" class="btn btn-ghost btn-sm" onclick="pickBasket('${p}',null)">Hapus</button>` : ''}</div>${items}</div>`;
@@ -4256,7 +4256,7 @@
               <div class="basket-note" style="margin-top:0.5rem">Satu pembayaran simulasi. Jika salah satu layanan tidak dapat ditahan, pembayaran tidak dilanjutkan. Periksa ulang pesanan.</div>` : '';
             box.innerHTML = `<div class="basket-box">
               <div class="basket-title">🧺 Tambah ke pesanan ini</div>
-              <div class="basket-note">Hanya hotel dan kendaraan di wilayah ${regName} untuk tanggal kunjunganmu. Opsional, hingga 6 pilihan berbeda.</div>
+              <div class="basket-note">Penginapan sekitar ${regName} dan pilihan rental untuk tanggal kunjunganmu. Opsional, hingga 6 pilihan berbeda. Lokasi serah terima rental perlu diperiksa dengan penyedia.</div>
               <button type="button" class="btn btn-ghost btn-sm" id="refreshBasketOffers" onclick="refreshBasketOffers()">Perbarui ketersediaan</button>${basketReviewNotice()}${groups}${rows}</div>`;
             const payBtn = document.getElementById('btnPayNow');
             if (payBtn) payBtn.textContent = picks.length ? `Bayar Keranjang (${fmt(basketGrand(b))})` : 'Saya Sudah Bayar';
