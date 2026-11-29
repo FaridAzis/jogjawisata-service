@@ -19,7 +19,7 @@ DDL="""CREATE TABLE IF NOT EXISTS interop_trace(
 PEERS={'hotel','transport','wisata','itinerary'}
 STATES={'awaiting_payment','reserved','cancelled','expired','paid','unpaid','refunded','not_assigned','ticket_issued','recorded','confirmed'}
 CODES={'NOT_AVAILABLE','HOLD_EXPIRED','HOLD_RELEASED','INVALID_OFFER','INVALID_PAYMENT','PAYMENT_NOT_SUPPORTED','IDEMPOTENCY_CONFLICT','UNAUTHORIZED','INTEROP_NOT_CONFIGURED','OUTCOME_UNKNOWN','NOT_READY','ADDON_NOT_CONFIGURED','INVALID_CURSOR','CONSENT_REQUIRED','VALIDATION_ERROR'}
-OPS={'capabilities','offers','hold','status','confirm','release','events','availability_refresh'}
+OPS={'capabilities','offers','hold','status','confirm','release','events','catalog_events','availability_refresh'}
 def install(conn):
     conn.execute(DDL)
 
@@ -29,6 +29,7 @@ def opaque(value):
 def operation(method,path):
     if path in ('/capabilities','/offers'): return path[1:]
     if path=='/booking-events': return 'events'
+    if path=='/catalog-events': return 'catalog_events'
     if path=='/holds' and method=='POST': return 'hold'
     if re.fullmatch(r'/holds/[A-Za-z0-9_-]+(?:/(?:confirm|release))?',path):
         return path.rsplit('/',1)[1] if path.endswith(('/confirm','/release')) else 'status'
