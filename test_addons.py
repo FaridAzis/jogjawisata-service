@@ -410,6 +410,35 @@ class AddonCheckout(unittest.TestCase):
                 self.assertEqual([json.loads(x[0])['offerCount'] for x in traces],[0,1])
             self.assertIn(C.get(f'/api/v1/bookings/{code}/addon-revisions').status_code,(401,403))
 
+    def test_17b_availability_failure_is_not_verified_empty_catalogue(self):
+        import json
+        code=self.booking()
+        url=f'/api/v1/bookings/{code}/addon-offers?provider=hotel'
+        original=self.fake.http
+        def sold_out(method,url,headers,body,timeout):
+            if '/offers?' in url and 'hotel.invalid' in url:
+                return 200,{'provider':'hotel','offers':[]}
+            return original(method,url,headers,body,timeout)
+        def unavailable(method,url,headers,body,timeout):
+            if '/offers?' in url and 'hotel.invalid' in url:
+                raise TimeoutError('synthetic timeout')
+            return original(method,url,headers,body,timeout)
+        for http in (sold_out,unavailable):
+            with mock.patch.object(addons,'_http',http):
+                response=C.get(url,headers=self.auth)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers.get('Cache-Control'),'no-store')
+            self.assertFalse(response.json['available'])
+            self.assertEqual(response.json['offers'],[])
+        with mock.patch.object(addons,'configured',return_value=[]):
+            disabled=C.get(url,headers=self.auth)
+        self.assertEqual(disabled.headers.get('Cache-Control'),'no-store')
+        with sqlite3.connect(self.db_path) as con:
+            rows=con.execute("SELECT outcome,http_status,response_summary FROM interop_trace WHERE operation='availability_refresh' AND target='hotel' ORDER BY sequence DESC LIMIT 3").fetchall()
+        self.assertEqual([(r[0],r[1]) for r in rows],[('disabled',None),('unavailable',None),('success',200)])
+        self.assertTrue(all(json.loads(r[2])['offerCount']==0 for r in rows))
+        self.assertEqual(self.status(code),'PENDING')
+
     def test_18_stale_paid_claim_recovers_without_repeating_provider_writes(self):
         code=self.booking()
         # Crash after provider confirms but before the local journal records proof.
