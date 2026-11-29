@@ -1,0 +1,97 @@
+name: Canonical checker - dedicated remote Turso staging
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/provider-contract-remote-staging.yml']
+permissions:
+  contents: read
+concurrency:
+  group: wisata-w2-isolated-staging
+  cancel-in-progress: false
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: interop-staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wisata
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Sapexxx/jogjatrip-itinerary
+          ref: b269f1b2e53d032ab3bb4b97796aa2bccb157fe5
+          path: canonical
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          (cd canonical/tools && npm ci --no-audit --no-fund)
+          pip install -r wisata/requirements.txt
+      - name: Exercise exact canonical contract against remote-backed loopback provider only
+        env:
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_STAGING_AUTH_TOKEN }}
+          STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
+          PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
+          TURSO_TRANSPORT: http
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ROOT="$PWD"
+          cd wisata
+          python - <<'PY'
+          import os, sys, subprocess, tempfile, time, urllib.request, urllib.error, json
+          from pathlib import Path
+          from secrets import token_hex
+          from datetime import date, timedelta
+          approved=os.environ['STAGING_HOST'].strip().lower()
+          prod=os.environ['PRODUCTION_HOST'].strip().lower()
+          assert approved=='jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+          assert prod=='jogjawisata-db-vercel-icfg-gtbmvi31m4fcel0kxlwmxwcj.aws-us-east-1.turso.io' and prod!=approved
+          assert os.environ['TURSO_AUTH_TOKEN'].strip()
+          a,b=token_hex(32),token_hex(32)
+          os.environ.update(TURSO_DATABASE_URL='libsql://'+approved,PARTNER_KEYS=f'hotel:{a},transport:{b}',INTEROP_OFFER_SIGNING_KEY=token_hex(32),SECRET_KEY=token_hex(32),ADMIN_PASSWORD='',ADMIN_TOKEN=token_hex(32))
+          root=Path(os.environ['ROOT'])
+          with tempfile.TemporaryDirectory() as directory:
+              fallback=Path(directory)/'forbidden.sqlite'
+              os.environ['DB_PATH']=str(fallback)
+              proc=subprocess.Popen([sys.executable,'-c','import app; app.app.run(host="127.0.0.1",port=8787,debug=False,use_reloader=False)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(90):
+                      try:
+                          with urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health',timeout=3) as r:
+                              if r.status==200: break
+                      except OSError: pass
+                      if proc.poll() is not None: raise AssertionError('Remote-backed provider exited')
+                      time.sleep(1)
+                  else: raise AssertionError('Remote-backed provider unavailable')
+                  req=urllib.request.Request('http://127.0.0.1:8787/api/v1/interop/capabilities',headers={'Authorization':'Bearer '+a})
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      assert json.load(r)['durableStorage'] is True
+                  assert not fallback.exists()
+                  # Checker sees only disposable academic inventory in dedicated staging DB.
+                  # It receives fixture partner tokens, never the database credential.
+                  checker_env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','TZ','CI')}
+                  result=subprocess.run(['node',str(root/'canonical/tools/interop-contract-check.mjs'),'--base','http://127.0.0.1:8787','--token',a,'--token2',b,'--entity','tourist_attraction','--region','diy:kabupaten-sleman','--start',(date.today()+timedelta(days=60)).isoformat(),'--confirm'],env=checker_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=240)
+                  (root/'contract-remote-evidence.txt').write_text(result.stdout)
+                  print(result.stdout)
+                  assert result.returncode==0 and '26 passed, 0 failed, 0 skipped' in result.stdout, 'Exact canonical checker must pass all 26 checks'
+                  assert not fallback.exists()
+                  print('PASS canonical checker on loopback with actual remote Turso storage; not HTTPS acceptance')
+              finally:
+                  proc.terminate()
+                  try: proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: canonical-remote-storage-evidence
+          path: contract-remote-evidence.txt
+          if-no-files-found: ignore
