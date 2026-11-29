@@ -127,6 +127,7 @@ def init():
         c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
         basket_checkout.install(c)
         booking_events.install(c)
+        booking_events.install_catalog(c)
         interop_monitor.install(c)
         # Keep migration and seed in the same transaction.
         # Isi data awal (idempotent: hanya jika tabel kosong)
