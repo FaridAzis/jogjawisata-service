@@ -11,7 +11,33 @@ This extends the locked checkout branch with the event feed/inbox from draft PR 
 ## Verification
 Local API tests: transaction rollback, duplicate/cursor, scheduler credentials, scope isolation, owner-only revisions, authoritative offer read changing from available to sold-out with no ticket mutation, privacy-minimized trace. Browser fixtures exercise event-driven refresh, removal of unavailable selection, explicit review and no payment write.
 
+## Verified local six-direction baseline
+
+Commit 0be9e6229852f203fc39d0f345d5a252dfee5eaf, Actions run 46257020933:
+actual booking-event HTTP feeds into all three provider implementations, including
+scope-separated inboxes, cursor replay and paid event evidence. Hotel uses its
+actual consumer with a loopback transport adapter; Transport uses the compiled
+Worker and a separate loopback-only fixture scope. This is not HTTPS staging.
+Pre-confirm hold coverage, automatic scheduling and itinerary consumption are
+not established by this run.
+
+## Separate catalogue invalidation candidate
+
+Wisata adds a transactional catalogue outbox for destination creation, deletion,
+and changed catalogue details, prices or daily quota. GET
+`/api/v1/interop/catalog-events?after=0&limit=50` uses the existing scoped feed
+credentials, a separate sequence and event ID namespace, bounded pagination,
+and no-store responses. Events provide resourceId, event type, priceChanged
+and capacityChanged flags and timestamp. These flags are invalidation signals,
+not historical remaining stock, prices, or payment evidence. Consumers must
+re-read the authoritative provider API; no event modifies inventory.
+Existing booking feeds and Contract 0.2 remain unchanged. Existing destinations
+are not retroactively emitted; initial synchronization requires a live catalogue
+read. New seed inserts emit creation events. This candidate only implements
+the Wisata publisher: Stay/Trans publishers, consumers, remote verification and
+cross-provider catalogue acceptance remain open.
+
 ## Remaining
-- Configure actual scoped peer credentials and external scheduler on isolated staging; verify real six-direction delivery and itinerary consumer support. Job accepts POST and does not assume Vercel cron support.
-- Hotel/Transport feed currently only booking events. Product creation, catalog price/detail updates, full refund, exact transactional stock-before/after and trace propagation by all peers need further provider implementation. Periodic live reads cover changes not yet signaled.
+- Configure actual scoped peer credentials and external scheduler on isolated staging; verify six-direction delivery over HTTPS and itinerary consumer support. Job accepts POST and does not assume Vercel cron support.
+- Hotel/Transport feed currently only booking events. Stay/Trans product creation, catalog price/detail updates, full refund, exact transactional stock-before/after and trace propagation by all peers need further provider implementation. Periodic live reads cover changes not yet signaled.
 - Feed retention, bounded historical backfill, resolution of an unknown hold without its ID, remote Turso migration tests and HTTPS acceptance remain open. No production writes are used for testing.
