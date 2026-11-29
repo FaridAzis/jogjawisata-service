@@ -22,7 +22,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS basket_items (
        booking_code TEXT NOT NULL, item_id TEXT NOT NULL, provider TEXT NOT NULL,
        offer_id TEXT NOT NULL, expected_total INTEGER NOT NULL,
-       state TEXT NOT NULL, hold_id TEXT, held_total INTEGER,
+       state TEXT NOT NULL, hold_id TEXT, held_total INTEGER, expires_at TEXT,
        voucher TEXT, payment_state TEXT, error_code TEXT,
        PRIMARY KEY(booking_code,item_id)
     )""",
@@ -85,7 +85,7 @@ def result(conn,code):
         'processing':bool(row['owner'])},'addons':lines}
 
 def _item_update(conn,code,item,**fields):
-    conn.execute('UPDATE basket_items SET '+','.join(k+'=?' for k in fields)+' WHERE booking_code=? AND item_id=?',
+    conn.execute('UPDATE basket_items SET '+','.join(k+'=?' for k in fields)+" WHERE booking_code=? AND item_id=? AND state<>'CONFIRMED'", 
                  (*fields.values(),code,item))
     conn.commit()
 
@@ -171,6 +171,13 @@ def _pay(conn,code,owner,now):
             raise RuntimeError('basket claim lost')
         if any(x['state']!='HELD' for x in items(conn,code)):
             raise RuntimeError('basket not fully held')
+        try:
+            if any((datetime.fromisoformat(x['expires_at'].replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()<=30 for x in items(conn,code)):
+                conn.rollback()
+                return False
+        except (ValueError,TypeError,AttributeError):
+            conn.rollback()
+            return False
         current=now()
         cur=conn.execute("""UPDATE bookings SET status='PAID',paid_at=?,payment_method=?,payment_reference=?,updated_at=?
             WHERE code=? AND status='PENDING' AND expires_at>? AND total=?""",
@@ -212,7 +219,7 @@ def checkout(conn,code,requests,method,customer,now):
               'customer':{k:v for k,v in customer.items() if v}})
             if not addons._hold_ok(p,d,_ref(code,item),row['offer_id']) or d.get('provider')!=p:
                 raise addons.Unknown('invalid hold')
-            _item_update(conn,code,item,state='HELD',hold_id=d['holdId'],held_total=d['totalPrice'])
+            _item_update(conn,code,item,state='HELD',hold_id=d['holdId'],held_total=d['totalPrice'],expires_at=d.get('expiresAt') if isinstance(d.get('expiresAt'),str) else None)
             fresh=conn.execute('SELECT * FROM basket_items WHERE booking_code=? AND item_id=?',(code,item)).fetchone()
             held_order.append(fresh)
             if d['totalPrice']!=row['expected_total'] or d.get('paymentState')!='unpaid':
