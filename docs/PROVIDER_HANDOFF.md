@@ -39,7 +39,7 @@ The Wisata extension documents optional simulated payment on CONFIRM, matching h
 | [Actual-provider E8/E9](https://github.com/FaridAzis/jogjawisata-service/actions/runs/46146570968) | PASS, three actual local providers, pinned JogjaTrip saga; no remote HTTPS claim |
 | [Simulated three-service checkout](https://github.com/FaridAzis/jogjatrans-service/actions/runs/46129738351) | PASS for one synthetic production basket, total IDR 660000; no real money |
 
-A separate [canonical remote-storage checker](https://github.com/FaridAzis/jogjawisata-service/actions/runs/46231402889) is running against an isolated remote Turso database with a loopback Flask provider. It is not deployed HTTPS staging.
+A separate [canonical remote-storage checker](https://github.com/FaridAzis/jogjawisata-service/actions/runs/46231402889) passed all 26 checks, zero failures and zero skips, against an isolated remote Turso database with a loopback Flask provider. It is not deployed HTTPS staging.
 
 ## Remaining provider and joint acceptance
 
@@ -50,3 +50,10 @@ A separate [canonical remote-storage checker](https://github.com/FaridAzis/jogja
 - Agree on exact contract, handoff schema/examples, payment/operator policy and provider origin. The JogjaTrip team owns I6, PR #25 and its production D1 migration/release.
 
 Never move production credentials into a staging environment. Rotate the previously exposed staging DB token via the owner-controlled Turso/GitHub settings and revalidate before final release.
+
+## Additional requested behavior (pending joint acceptance)
+
+- Align the customer-facing JogjaTrans simulated payment flow with JogjaStay, while retaining existing unpaid/onsite options until the team approves the policy for standalone rentals. The optional partner CONFIRM simulated payment extension already exists; the provider must verify the held amount and reuse the reservation on retry.
+- Send a booking notification to authorized peer services after a successful committed booking or relevant state change. Define the event contract and receiver ownership before activation. Use minimal non-personal fields (event ID, provider, resource ID, booking reference, dates, state and event time), authenticated delivery, idempotent receipt and retry/reconciliation.
+- A booking notification is not a booking instruction. A hotel-only booking must not decrement unrelated transport or attraction stock. For a bundle, each selected provider performs its own HOLD/CONFIRM/RELEASE and updates authoritative inventory atomically. Consumers refresh availability from that owner; notification retries must not duplicate inventory changes.
+- Existing Wisata webhook emitter and payment candidate implementations are starting points, not proof of six-direction event delivery. Verify standalone payment, bundle payment, event delivery/replay, and inventory correctness on isolated staging before enabling any new production policy.
