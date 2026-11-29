@@ -25,7 +25,6 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Verify real remote transaction behavior on explicitly approved staging only
         env:
-          TURSO_DATABASE_URL: ${{ secrets.TURSO_STAGING_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_STAGING_AUTH_TOKEN }}
           STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
           PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
@@ -41,25 +40,11 @@ jobs:
 
           approved = os.environ['STAGING_HOST'].strip().lower()
           production = os.environ['PRODUCTION_HOST'].strip().lower()
-          assert approved.startswith('jogjawisata-interop-staging-') and approved.endswith('.turso.io'), 'Approved staging hostname is missing or malformed'
-          assert production and production.endswith('.turso.io') and production != approved, 'Production host missing, malformed, or matches staging'
-          raw = os.environ['TURSO_DATABASE_URL'].strip()
-          assert raw, 'Staging URL secret missing'
-          # Accept equivalent formatting only; never replace a mismatched hostname.
-          if raw.startswith('TURSO_DATABASE_URL='):
-              raw = raw.split('=', 1)[1].strip()
-          if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
-              raw = raw[1:-1].strip()
-          if raw.lower() == approved:
-              raw = 'libsql://' + approved
-          url = urllib.parse.urlsplit(raw)
-          host = (url.hostname or '').lower()
-          assert url.scheme in ('libsql','https'), 'Staging URL must have libsql or https scheme'
-          assert host.endswith('.turso.io'), 'Staging URL hostname must end in .turso.io'
-          assert host.startswith('jogjawisata-interop-staging-'), 'Dedicated staging database name required'
-          assert host == approved, 'Staging URL hostname does not match approved staging host'
-          assert not url.username and not url.password and url.port is None and url.path in ('','/') and not url.query and not url.fragment, 'Staging URL must be a bare database origin'
-          os.environ['TURSO_DATABASE_URL'] = 'libsql://' + host
+          # The database origin is not a credential. Derive it from the independently
+          # approved, exact dedicated staging host rather than a redundant URL secret.
+          assert approved == 'jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io', 'Unexpected approved staging host'
+          assert production == 'jogjawisata-db-vercel-icfg-gtbmvi31m4fcel0kxlwmxwcj.aws-us-east-1.turso.io' and production != approved, 'Unexpected production host or staging collision'
+          os.environ['TURSO_DATABASE_URL'] = 'libsql://' + approved
           assert os.environ['TURSO_AUTH_TOKEN'].strip(), 'Staging token missing'
           tag = uuid.uuid4().hex
           a, b = token_hex(32), token_hex(32)
