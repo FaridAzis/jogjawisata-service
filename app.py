@@ -839,17 +839,30 @@ def addon_offers(code):
     provider = request.args.get('provider', '')
     if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
     revision=booking_events.revisions(db())[provider]
-    if provider not in addons.configured(): return jsonify({'provider': provider, 'available': False, 'offers': [],'revision':revision})
+    started=time.monotonic()
+    def respond(offers, outcome, region=None):
+        # Preserve the existing customer API while distinguishing a verified
+        # empty catalogue from a failed read in staff communication evidence.
+        data={'provider':provider,'available':bool(offers),'offers':offers,'revision':revision}
+        if region: data['regionId']='diy:'+region
+        interop_monitor.record('out',provider,'availability_refresh',
+            200 if outcome=='success' else None,started,
+            data={'offers':offers,'available':bool(offers),'nextCursor':revision},outcome=outcome)
+        response=jsonify(data)
+        response.headers['Cache-Control']='no-store'
+        return response
+    if provider not in addons.configured():
+        return respond([], 'disabled')
     d = db().execute('SELECT region FROM destinations WHERE id=?', (r['destination_id'],)).fetchone()
+    if not d or not d['region']:
+        return respond([], 'unavailable')
     try:
-        offers = addons.recommend(r['visit_date'], d['region'] if d else '', provider)
+        offers = addons.recommend(r['visit_date'], d['region'], provider)
     except (addons.Rejected, addons.Unknown):
-        return jsonify({'provider': provider, 'available': False, 'offers': [],'revision':revision})
+        return respond([], 'unavailable')
     # Only acknowledge the revision sampled BEFORE the authoritative provider read.
     # A concurrently received event causes another refresh, rather than being lost.
-    interop_monitor.record('out',provider,'availability_refresh',200,time.monotonic(),data={'offers':offers,'available':bool(offers),'nextCursor':revision})
-    response=jsonify({'provider':provider,'available':bool(offers),'regionId':'diy:' + d['region'],'offers':offers,'revision':revision})
-    response.headers['Cache-Control']='no-store';return response
+    return respond(offers, 'success', d['region'])
 
 @api_bp.get('/bookings/<code>/addon-revisions')
 def addon_revisions(code):
