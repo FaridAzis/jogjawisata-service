@@ -757,7 +757,7 @@ PAYMENT_METHODS = {'qris', 'va_bca', 'va_bni', 'va_mandiri', 'gopay', 'ovo', 'da
 def settle_pending(r, code, method):
     """The one simulated payment of a PENDING ticket booking. Returns (booking_json, None) or (None, error_response)."""
     if r['expires_at'] and r['expires_at'] < now_iso():
-        db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=?", (now_iso(), code))
+        db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=? AND status='PENDING' AND expires_at < ?", (now_iso(), code, now_iso()))
         db().commit()
         return None, err('Waktu pembayaran habis', 410)
     now = now_iso()
@@ -1438,6 +1438,14 @@ def production_safety():
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 
+def verify_vercel_target():
+    # The ordinary project preview has previously shared the production database.
+    # Deny preview imports BEFORE init() can migrate or write to that database.
+    # Use the dedicated, separately configured staging project for HTTPS acceptance.
+    if IS_VERCEL and os.getenv('VERCEL_ENV') == 'preview':
+        raise RuntimeError('Shared-project preview runtime disabled; use isolated staging')
+
+verify_vercel_target()
 if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
     raise RuntimeError('Persistent database and secure session key required on Vercel')
 init()
