@@ -1,6 +1,6 @@
 # JogjaWisata — Exchange, Understand, Utilize candidate
 
-This extends the locked checkout branch with the event feed/inbox from draft PR #4. No shared Contract 0.2 mutation; other repositories and production are unchanged.
+This extends the locked checkout branch with the event feed/inbox from draft PR #4. No shared Contract 0.2 mutation or production deployment. Peer implementation candidates are in their own draft branches.
 
 ## Data flow
 1. A committed booking insert, relevant update or delete appends a durable outbox record in the same transaction. Rollback produces no event. The independently authenticated cursor feed accepts hotel, transport and itinerary credentials. Expiry is emitted when the existing lazy expiry operation changes a booking; authoritative availability already excludes expired holds.
@@ -33,11 +33,9 @@ not historical remaining stock, prices, or payment evidence. Consumers must
 re-read the authoritative provider API; no event modifies inventory.
 Existing booking feeds and Contract 0.2 remain unchanged. Existing destinations
 are not retroactively emitted; initial synchronization requires a live catalogue
-read. New seed inserts emit creation events. This candidate only implements
-the Wisata publisher: Stay/Trans publishers, consumers, remote verification and
-cross-provider catalogue acceptance remain open.
+read. New seed inserts emit creation events. All three provider candidates publish and consume the independent stream. Local Actions run 46264415223 verified all six catalogue directions with actual HTTP feeds, independent scoped inboxes, pagination and replay. Transport stock override mutation was observed through live Wisata offer reads. The admin monitor exposes scoped catalogue cursors, incoming invalidation flags and separate booking/catalogue sync results. Catalogue sync is opt-in via CATALOG_EVENT_SYNC_ENABLED=true; scheduler must call both sync endpoints. Hotel and Transport checkout revision checks are separate candidate commits, pending CI. Signals never substitute for authoritative holds.
 
 ## Remaining
 - Configure actual scoped peer credentials and external scheduler on isolated staging; verify six-direction delivery over HTTPS and itinerary consumer support. Job accepts POST and does not assume Vercel cron support.
-- Hotel/Transport feed currently only booking events. Stay/Trans product creation, catalog price/detail updates, full refund, exact transactional stock-before/after and trace propagation by all peers need further provider implementation. Periodic live reads cover changes not yet signaled.
+- Transport catalogue prices/details are static build data; only mutable stock overrides emit catalogue invalidations. Full confirmed refund, exact transactional stock-before/after, automatic event scheduling and trace propagation by all peers are not proven. Periodic live reads and final holds remain authoritative.
 - Feed retention, bounded historical backfill, resolution of an unknown hold without its ID, remote Turso migration tests and HTTPS acceptance remain open. No production writes are used for testing.

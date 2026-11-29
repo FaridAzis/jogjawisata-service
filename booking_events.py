@@ -206,6 +206,7 @@ def register(blueprint, database, staff_authorized=lambda: False):
         data=interop_monitor.snapshot(conn)
         data['revisions']=revisions(conn)
         data['catalogRevisions']=catalog_revisions(conn)
+        data['incomingCatalogEvents']=[json.loads(r['payload']) for r in conn.execute('SELECT payload FROM catalog_event_inbox WHERE scope=? ORDER BY received_at DESC,provider,sequence DESC LIMIT 50',(os.getenv('BOOKING_EVENT_SCOPE',''),)).fetchall()]
         data['incomingEvents']=[json.loads(r['payload']) for r in conn.execute('SELECT payload FROM booking_event_inbox WHERE scope=? ORDER BY received_at DESC,provider,sequence DESC LIMIT 50',(os.getenv('BOOKING_EVENT_SCOPE',''),)).fetchall()]
         data['outgoingEvents']=[{k:r[k] for k in ('sequence','event_type','resource_id','visit_date','quantity','status','previous_status','occurred_at')} for r in conn.execute('SELECT * FROM booking_event_outbox ORDER BY sequence DESC LIMIT 50').fetchall()]
         response=jsonify(data);response.headers['Cache-Control']='no-store';return response

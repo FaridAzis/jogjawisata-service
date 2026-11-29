@@ -97,7 +97,11 @@ class TestBookingEventFeed(unittest.TestCase):
             with patch.object(booking_events,'_read_catalog_page',return_value={'events':[invalid],'nextCursor':2,'hasMore':False}):
                 self.assertEqual(self.client.post(path,headers=staff).json['peers']['hotel']['status'],'unavailable')
             self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],1)
-            self.assertEqual(self.client.get('/api/v1/admin/interop-monitor',headers=staff).json['catalogRevisions']['hotel'],1)
+            monitor=self.client.get('/api/v1/admin/interop-monitor',headers=staff).json
+            self.assertEqual(monitor['catalogRevisions']['hotel'],1)
+            self.assertEqual(len(monitor['incomingCatalogEvents']),1)
+            self.assertEqual(monitor['incomingCatalogEvents'][0]['eventId'],'hotel:catalog:1')
+            self.assertNotIn('discard',str(monitor['incomingCatalogEvents']))
         with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production','CATALOG_EVENT_SYNC_ENABLED':'false'}):
             self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],0)
             self.assertEqual(booking_events.sync_catalog_peer(self.conn,'hotel')['status'],'disabled')
