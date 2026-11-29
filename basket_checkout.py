@@ -243,7 +243,7 @@ def _paid_proof(d,row,reference):
     return (d.get('holdId')==row['hold_id'] and d.get('reservationState')=='reserved'
             and d.get('paymentState')=='paid' and isinstance(payment,dict)
             and payment.get('reference')==reference and payment.get('method')=='simulated'
-            and d.get('totalPrice')==row['expected_total']
+            and type(d.get('totalPrice')) is int and d['totalPrice']==row['expected_total']
             and isinstance(voucher,dict) and isinstance(voucher.get('code'),str) and bool(addons.ID_RE.fullmatch(voucher['code'])))
 
 def _record_confirm(conn,code,row,d,owner):
@@ -356,7 +356,9 @@ def checkout(conn,code,requests,method,customer,now):
         except addons.Unknown:
             try:
                 d=addons._call(p,'GET','/holds/'+hid)
-                if _paid_proof(d,row,reference):
+                # A status GET must match the complete provider hold identity.
+                if (d.get('provider')==p and d.get('externalRef')==_ref(code,item)
+                        and _paid_proof(d,row,reference)):
                     _record_confirm(conn,code,row,d,owner)
                     continue
             except (addons.Unknown,addons.Rejected):
