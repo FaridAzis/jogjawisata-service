@@ -142,12 +142,20 @@ def _finish(conn,code,owner,state,now):
         raise ClaimLost('basket claim lost')
     conn.commit()
 
-def _recover_claim(conn,code):
+def _recover_claim(conn,code,*,refund_expected_state=None):
     """CAS fence; never assume a timed-out network request did not execute."""
     conn.execute('BEGIN IMMEDIATE')
     try:
         row=order(conn,code)
         if not row or row['state'] in ('CONFIRMED','REVIEW_REQUIRED') or (row['owner'] and not _stale(row)):
+            conn.rollback()
+            return None
+        # Refund must not take over a concurrent recovery or restore a stale
+        # pre-claim order state. Check the expected idle paid state under lock.
+        if refund_expected_state is not None and (
+            row['owner'] or row['payment_state']!='paid' or
+            row['state'] not in ('PARTIAL','UNKNOWN') or row['state']!=refund_expected_state
+        ):
             conn.rollback()
             return None
         owner=secrets.token_hex(16)
@@ -416,7 +424,7 @@ def refund_unfulfilled(conn,code,requested,now):
         return result(conn,code),'REFUND_NOT_READY'
     if any(x['state']!='CONFIRM_FAILED' or x['payment_state']!='unpaid' or not x['hold_id'] for x in new):
         return result(conn,code),'REFUND_NOT_ELIGIBLE'
-    owner=_recover_claim(conn,code)
+    owner=_recover_claim(conn,code,refund_expected_state=row['state'])
     if not owner: return result(conn,code),'REFUND_NOT_READY'
     # The pre-claim snapshot is not authoritative; re-read under exclusive claim.
     recorded=refunds(conn,code)
