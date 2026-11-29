@@ -4142,6 +4142,7 @@
             const b=_payState.booking, active=_basket;
             if (!b || b.status!=='PENDING' || active.code!==b.code || active.loading || active.refreshing || active.existing || _basketPaying || !document.getElementById('payBasket')) return false;
             active.refreshing=true;
+            const btn=document.getElementById('btnPayNow'); if(btn)btn.disabled=true;
             let changed=false;
             try {
                 let revisions={};
@@ -4167,7 +4168,7 @@
                     active.offers[p]=next; active.available[p]=next.length>0; active.pick[p]=picks;
                     active.revisions[p]=revision;
                 }));
-                if (_basket!==active) return false;
+                if (_basket!==active || !document.getElementById('payBasket')) return false;
                 active.checkedAt=Date.now();
                 if (changed) { active.review=true; active.consent=false; }
                 renderBasket();

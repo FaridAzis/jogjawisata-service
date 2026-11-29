@@ -58,8 +58,10 @@ def _authorized():
     keys = {}
     for item in os.getenv('BOOKING_EVENT_FEED_KEYS', '').split(','):
         peer, sep, key = item.strip().partition(':')
-        if not sep:
+        if not item.strip():
             continue
+        if not sep:
+            return False
         if peer not in ('hotel', 'transport', 'itinerary') or peer in keys or len(key) < 32 or len(key) > 256:
             return False
         keys[peer] = key
@@ -155,6 +157,7 @@ def _read_page(origin, token, after):
             raise ValueError('Unexpected event page')
         return json.loads(raw)
 def _clean_event(event, peer, after):
+    if not isinstance(event,dict): raise ValueError('Invalid event')
     seq = event.get('sequence')
     if type(seq) is not int or not after < seq <= 9007199254740991:
         raise ValueError('Invalid sequence')

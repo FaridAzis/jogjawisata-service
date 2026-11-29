@@ -488,3 +488,51 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     assert page.is_disabled('#btnPayNow')
     assert page.locator('.eticket').count()==0
     assert not page.errors
+
+
+def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(server,page):
+    """A peer event advances the cursor, then live offer read removes last-unit stock.
+    The browser fixture models provider responses; it does not claim live delivery.
+    """
+    import re
+    email=f'event{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Event','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(6),'qty':1}).encode(),headers=headers)
+    code=json.load(urllib.request.urlopen(req))['code']
+    prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
+    state={'revision':0,'offers':0,'pay_writes':0}
+    def offer_route(route):
+        p='hotel' if 'provider=hotel' in route.request.url else 'transport'
+        state['offers']+=1
+        offers=[{'offerId':'room-'+str(state['revision']),'resourceId':'R-1','name':'Kamar terakhir','totalPrice':100000,'remaining':1,'provider':p,'period':{'startDate':_day(6),'endDate':_day(7)}}] if p=='hotel' and state['revision']==0 else []
+        route.fulfill(status=200,json={'available':bool(offers),'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers,'revision':state['revision'] if p=='hotel' else 0})
+    def revision_route(route):
+        route.fulfill(status=200,json={'revisions':{'hotel':state['revision'],'transport':0}})
+    def forbidden_pay(route):
+        state['pay_writes']+=1
+        route.fulfill(status=409,json={'code':'TEST_UNEXPECTED_PAY'})
+    page.route(re.compile(prefix+r'/addon-offers\?provider=(hotel|transport)$'),offer_route)
+    page.route(re.compile(prefix+r'/addon-revisions$'),revision_route)
+    page.route(re.compile(prefix+r'/(?:pay|checkout)$'),forbidden_pay)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    page.evaluate("(code)=>location.hash='#/bayar/'+code",code)
+    page.wait_for_selector('.basket-offer')
+    page.locator('.basket-offer').click()
+    page.click('.pay-method[data-id="qris"]')
+    assert page.is_enabled('#btnPayNow')
+    reads=state['offers']
+    # Invoke exactly the periodic refresh routine, without waiting on a timer.
+    state['revision']=1
+    page.evaluate('refreshBasket(false)')
+    page.wait_for_selector('#ackBasketReview')
+    assert state['offers']>reads
+    assert page.locator('.basket-offer.selected').count()==0
+    assert page.is_disabled('#btnPayNow')
+    assert state['pay_writes']==0
+    page.click('#ackBasketReview')
+    assert page.is_enabled('#btnPayNow')
+    assert state['pay_writes']==0
+    assert not page.errors

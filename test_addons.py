@@ -319,6 +319,40 @@ class AddonCheckout(unittest.TestCase):
         finally:
             con.close()
 
+    def test_17_received_event_revision_forces_owner_offer_read_without_ticket_mutation(self):
+        import booking_events
+        from unittest.mock import patch
+        code=self.booking()
+        url=f'/api/v1/bookings/{code}/addon-offers?provider=hotel'
+        event={'eventId':'hotel:1','sequence':1,'provider':'hotel','type':'booking.changed','resourceId':'R-1',
+            'visitDate':VISIT,'quantity':1,'status':'confirmed','occurredAt':'2026-11-29T06:00:00.000Z'}
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_HOTEL_TOKEN':'test-event-peer-credential-123456789'}):
+            before=C.get(url,headers=self.auth).json
+            self.assertEqual(before['revision'],0)
+            self.assertTrue(before['available'])
+            with sqlite3.connect(self.db_path) as con:
+                con.row_factory=sqlite3.Row
+                with patch.object(booking_events,'_read_page',return_value={'events':[event],'nextCursor':1,'hasMore':False}):
+                    self.assertEqual(booking_events.sync_peer(con,'hotel')['received'],1)
+            self.assertEqual(C.get(f'/api/v1/bookings/{code}/addon-revisions',headers=self.auth).json['revisions']['hotel'],1)
+            original=self.fake.http
+            def sold_out(method,url,headers,body,timeout):
+                if '/offers?' in url and 'hotel.invalid' in url:
+                    return 200,{'provider':'hotel','offers':[]}
+                return original(method,url,headers,body,timeout)
+            with patch.object(addons,'_http',sold_out):
+                after=C.get(url,headers=self.auth).json
+            self.assertEqual(after['revision'],1)
+            self.assertFalse(after['available'])
+            self.assertEqual(after['offers'],[])
+            self.assertEqual(self.status(code),'PENDING')
+            with sqlite3.connect(self.db_path) as con:
+                traces=con.execute("SELECT response_summary FROM interop_trace WHERE operation='availability_refresh' AND target='hotel' ORDER BY sequence DESC LIMIT 2").fetchall()
+                self.assertEqual(len(traces),2)
+                import json
+                self.assertEqual([json.loads(x[0])['offerCount'] for x in traces],[0,1])
+            self.assertIn(C.get(f'/api/v1/bookings/{code}/addon-revisions').status_code,(401,403))
+
     def test_12_other_users_cannot_checkout(self):
         code = self.booking()
         r = C.post(f'/api/v1/bookings/{code}/checkout', json={'payment': {'method': 'qris'}, 'addons': []})

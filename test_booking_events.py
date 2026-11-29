@@ -12,6 +12,7 @@ class TestBookingEventFeed(unittest.TestCase):
         self.conn.execute('CREATE TABLE bookings(code TEXT PRIMARY KEY,destination_id INTEGER,visit_date TEXT,qty INTEGER,status TEXT,name TEXT,email TEXT,phone TEXT)')
         booking_events.install(self.conn)
         booking_events.install(self.conn)
+        booking_events.interop_monitor.install(self.conn)
         self.conn.commit()
         app = Flask(__name__)
         bp = Blueprint('events', __name__)
@@ -85,3 +86,33 @@ class TestBookingEventFeed(unittest.TestCase):
         self.assertEqual(len(data['events']),1)
         self.assertNotIn('Must not be retained',str(data))
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
+
+
+    def test_scheduler_has_separate_auth_and_revision_is_scope_isolated(self):
+        secret='scheduler-local-only-test-key-123456789'
+        event={'eventId':'transport:3','sequence':3,'provider':'transport','type':'booking.changed','resourceId':'V-1',
+               'visitDate':'2027-01-01','quantity':1,'status':'cancelled','occurredAt':'2026-11-29T06:00:00.000Z'}
+        path='/api/v1/internal/booking-events/sync'
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_SYNC_SECRET':secret,'BOOKING_EVENT_TRANSPORT_TOKEN':self.token,'BOOKING_EVENT_HOTEL_TOKEN':''}):
+            self.assertEqual(self.client.post(path,headers={'Authorization':'Bearer '+self.token}).status_code,401)
+            with patch.object(booking_events,'_read_page',return_value={'events':[event],'nextCursor':3,'hasMore':False}):
+                self.assertEqual(self.client.post(path,headers={'Authorization':'Bearer '+secret}).json['peers']['transport']['status'],'ok')
+            self.assertEqual(booking_events.revisions(self.conn),{'hotel':0,'transport':3})
+            self.assertEqual(self.client.get('/api/v1/admin/interop-monitor').status_code,401)
+            snapshot=self.client.get('/api/v1/admin/interop-monitor',headers={'X-Test-Staff':'yes'}).json
+            self.assertEqual(snapshot['revisions']['transport'],3)
+            self.assertEqual(len(snapshot['incomingEvents']),1)
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production'}):
+            self.assertEqual(booking_events.revisions(self.conn),{'hotel':0,'transport':0})
+
+    def test_itinerary_feed_auth_and_delete_event(self):
+        other='local-itinerary-event-token-123456789'
+        with patch.dict(os.environ,{'BOOKING_EVENT_FEED_KEYS':'hotel:'+self.token+',itinerary:'+other}):
+            self.insert()
+            self.conn.commit()
+            self.conn.execute("DELETE FROM bookings WHERE code='BOOK-1'")
+            self.conn.commit()
+            r=self.client.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+other})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual([e['status'] for e in r.json['events']],['PENDING','CANCELLED'])
+            self.assertEqual(r.json['events'][-1]['previousStatus'],'PENDING')
