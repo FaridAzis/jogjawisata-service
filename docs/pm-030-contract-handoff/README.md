@@ -1,0 +1,9 @@
+# Contract 0.3.0 — review handoff, NOT canonical
+
+Prepared from actual canonical Contract 0.2.0 and Wisata payment schema for the JogjaTrip developer, who owns Prompt 1. Not an approved contract, not a parallel contract for providers, and not a replacement of any runtime file. Source blobs: canonical YAML 69459891fbc8dce073bc804f982a20149e857094; Wisata YAML 847f8f77765134deaacc153168ab2f59ddb7f6b1; canonical capability schema 891574d8eeba212908fb97ee360153022095529f; canonical hold schema 60b0f56eb1645b9def5eaac9912935b3e620566d.
+
+Includes proposed additive YAML and 8 JSON schemas, status vocabulary, log and flag documents. The existing six paths and old wire status values remain intact except the optional confirm body and added capabilities/version acceptance. Preserve previousDate in event schema for existing reschedule feeds. New feed schema requires schemaVersion. Values tagged SEPAKATI remain proposals.
+
+Outstanding: review canonical event status semantics, cancellation policy and refund outcome, per-line correlation/reference compatibility, release vocabulary versus 0.2, optional amount in payment proof and 0.3 capability negotiation. Align YAML and JSON Schema with the canonical generator/validator. Extend the existing checker (payment mismatch and unchanged hold, replay, separate reader auth and monotonic feed, cancel reserved only, stock/refund/event once, legacy behavior unchanged); test old fixtures and new provider fixtures. This package has NOT been run through the canonical checker or reviewed by the contract owner. No implementation of Prompt 2–5 is authorized by this draft.
+
+Owner should integrate only reviewed changes in canonical contract/0.3.0 and open the single PR requested by PM; three provider developers review it. Do not merge or deploy this handoff into any runtime.
