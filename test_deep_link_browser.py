@@ -583,3 +583,48 @@ def test_partial_refund_receipt_preserves_confirmed_voucher(server,page):
     assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
     assert page.locator('#refundUnfulfilledBtn').count()==0
     assert not page.errors
+
+
+def test_payment_navigation_isolates_stale_booking(server, page):
+    """A delayed booking read cannot overwrite a newer payment view."""
+    email=f'nav{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Navigasi','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    def create(offset):
+        req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(offset),'qty':1}).encode(),headers=headers)
+        return json.load(urllib.request.urlopen(req))['code']
+    first, second = create(8), create(9)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    # Deliberately pause the old response after its real API read, without sleeps.
+    page.evaluate("""first => {
+        const original=api;
+        window.testPaymentWrites=0;
+        api=async (path, opts={})=>{
+            if (/\\/(pay|checkout)$/.test(path) && opts.method==='POST') {
+                window.testPaymentWrites++; throw new Error('Unexpected payment');
+            }
+            const value=await original(path,opts);
+            if (path==='/bookings/'+first) {
+                await new Promise(resolve=>{window.releaseOldBooking=resolve;});
+            }
+            return value;
+        };
+        location.hash='#/bayar/'+first;
+    }""",first)
+    page.wait_for_function("typeof window.releaseOldBooking === 'function'")
+    page.evaluate("code=>location.hash='#/bayar/'+code",second)
+    page.wait_for_selector('#btnPayNow')
+    page.wait_for_function("!_basket.loading && _basket.loaded")
+    page.click('.pay-method[data-id="qris"]')
+    page.evaluate("window.releaseOldBooking()")
+    # Drain the delayed async continuation and verify both the view and payment guard.
+    page.evaluate("async ()=>{await Promise.resolve(); await Promise.resolve();}")
+    assert page.evaluate("_payState.booking.code")==second
+    assert second in page.inner_text('#payRoot')
+    assert first not in page.inner_text('#payRoot')
+    page.evaluate("code=>doPay(code)",first)
+    assert page.evaluate("window.testPaymentWrites")==0
+    assert page.evaluate("_payState.booking.code")==second
+    assert not page.errors
