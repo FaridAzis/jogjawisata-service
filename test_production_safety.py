@@ -60,3 +60,33 @@ class TestProductionSafety(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,match):
                         app.verify_vercel_target()
 
+
+
+    def test_staging_outage_reports_503_without_crashing_or_falling_back(self):
+        with patch.object(app, 'STAGING_RUNTIME', True), patch.object(app, '_staging_initialized', False), \
+             patch.object(app, '_staging_init_retry_at', 0), patch.object(app, 'init', side_effect=TimeoutError) as start, \
+             patch.object(app.db_turso, 'is_durable') as probe:
+            client = app.app.test_client()
+            health = client.get('/api/v1/health')
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.json['scope'], 'process_liveness')
+            self.assertFalse(health.json['databaseInitialized'])
+            self.assertEqual(client.get('/api/v1/interop/capabilities').status_code, 401)
+            start.assert_not_called()
+            ready = client.get('/api/v1/readiness')
+            self.assertEqual(ready.status_code, 503)
+            self.assertFalse(ready.json['durableStorage'])
+            self.assertEqual(client.get('/api/v1/destinations').status_code, 503)
+            start.assert_called_once()
+            probe.assert_not_called()
+
+    def test_staging_initialization_once_per_process_on_success(self):
+        with patch.object(app, 'STAGING_RUNTIME', True), patch.object(app, '_staging_initialized', False), \
+             patch.object(app, '_staging_init_retry_at', 0), patch.object(app, 'init') as start, \
+             patch.object(app.db_turso, 'is_durable', return_value=True), \
+             patch.dict('os.environ', {'PARTNER_KEYS':'hotel:'+('h'*32),'INTEROP_OFFER_SIGNING_KEY':'s'*32}):
+            client = app.app.test_client()
+            self.assertEqual(client.get('/api/v1/readiness').status_code, 200)
+            self.assertTrue(client.get('/api/v1/health').json['databaseInitialized'])
+            self.assertEqual(client.get('/api/v1/readiness').status_code, 200)
+            start.assert_called_once()
