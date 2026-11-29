@@ -914,7 +914,7 @@ def checkout_basket(code):
     out['booking']=booking(one(code))
     if out['status']=='REVIEW_REQUIRED':
         return jsonify({**out,'code':'BASKET_REVIEW_REQUIRED','message':'Add-on tidak dapat ditahan sesuai pilihan. Belum dibayar. Batalkan pesanan ini dan pilih ulang.'}),409
-    if out['status'] in ('PREPARING','UNKNOWN_BEFORE_PAYMENT','PAID_CONFIRMING'):
+    if out['status'] in ('PREPARING','UNKNOWN_BEFORE_PAYMENT','PAID_CONFIRMING','RECOVERING'):
         return jsonify({**out,'code':'BASKET_PROCESSING','message':'Status keranjang belum pasti. Jangan buat pembayaran baru; periksa status pesanan.'}),503
     return jsonify(out)
 

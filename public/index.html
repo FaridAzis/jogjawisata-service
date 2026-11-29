@@ -4220,6 +4220,11 @@
             if (_basket.existing) {
                 const status = _basket.existing.status;
                 box.innerHTML = `<div class="basket-box"><strong>Status keranjang: ${esc(status)}</strong><p class="basket-note">${status === 'REVIEW_REQUIRED' ? 'Belum dibayar. Batalkan pesanan ini untuk memilih layanan kembali.' : 'Jangan membuat pembayaran baru. Muat ulang atau hubungi layanan pelanggan untuk pemeriksaan.'}</p></div>`;
+                if (_basket.existing.order?.recoveryAvailable && status!=='REVIEW_REQUIRED') {
+                    const recovery=document.createElement('button'); recovery.type='button'; recovery.className='btn btn-ghost btn-sm'; recovery.textContent='Periksa status provider';
+                    recovery.onclick=async()=>{ recovery.disabled=true; try { await api(`/bookings/${encodeURIComponent(b.code)}/addons/reconcile`,{method:'POST'}); _basket.loaded=false; await loadBasket(b); } catch(e) { toast('Status belum dapat diperiksa.','error'); recovery.disabled=false; } };
+                    box.appendChild(recovery);
+                }
                 if (legacy) legacy.style.display = 'none';
                 const btn = document.getElementById('btnPayNow'); if (btn) btn.disabled = true;
                 return;
@@ -4267,7 +4272,9 @@
         };
         const ADDON_STATE = {
             CONFIRMED: ['basket-state-ok', 'Reservasi terkonfirmasi'],
-            HOLD_PENDING: ['basket-state-warn', 'Belum ditahan'],
+            NOT_STARTED: ['basket-state-warn', 'Belum dikirim'],
+            HOLD_IN_FLIGHT: ['basket-state-warn', 'Permintaan hold sedang diperiksa'],
+            HOLD_PENDING: ['basket-state-warn', 'Status hold belum pasti'],
             RELEASE_PENDING: ['basket-state-warn', 'Pelepasan sedang diperiksa'],
             HOLD_FAILED: ['basket-state-warn', 'Tidak ikut: penyedia tidak bisa menahannya'],
             RELEASED: ['basket-state-warn', 'Dilepas, tidak ada tagihan'],
@@ -4294,7 +4301,7 @@
                 }).join('');
                 const bad = r.status !== 'CONFIRMED' || r.addons.some(a => a.state !== 'CONFIRMED' || a.paymentState !== 'paid');
                 const invoice = r.order ? `<div class="price-summary"><div class="price-row"><span>Pesanan induk</span><span>${esc(r.order.orderId)}</span></div><div class="price-row"><span>Status pesanan</span><span>${esc(r.status)}</span></div><div class="price-row"><span>Pembayaran simulasi</span><span>${esc(r.order.paymentState)}</span></div><div class="price-row"><span>Total keranjang</span><span>${fmt(r.order.totalPrice)}</span></div><div class="price-row"><span>Alokasi terverifikasi</span><span>${fmt(r.order.allocatedTotal)}</span></div><div class="price-row"><span>Alokasi menunggu</span><span>${fmt(r.order.pendingAllocation)}</span></div></div>` : '';
-                el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${invoice}${rows}${bad && r.order && r.order.paymentState === 'paid' && !r.order.processing ? '<button type="button" class="btn btn-ghost btn-sm" id="reconcileBasket">Periksa status provider</button>' : ''}
+                el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${invoice}${rows}${bad && r.order && r.order.paymentState === 'paid' && r.order.recoveryAvailable ? '<button type="button" class="btn btn-ghost btn-sm" id="reconcileBasket">Periksa status provider</button>' : ''}
                   ${bad ? '<div class="basket-note" style="margin-top:0.5rem">Satu atau lebih layanan belum selesai. Jangan bayar ulang. Periksa status atau hubungi layanan pelanggan.</div>' : ''}</div>`;
                 const retry = document.getElementById('reconcileBasket');
                 if (retry) retry.addEventListener('click', async () => { retry.disabled=true; try { await api(`/bookings/${encodeURIComponent(code)}/addons/reconcile`, {method:'POST'}); await loadAddonResult(code); } catch(e) { toast('Status belum dapat diperiksa.', 'error'); retry.disabled=false; } });

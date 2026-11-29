@@ -353,6 +353,70 @@ class AddonCheckout(unittest.TestCase):
                 self.assertEqual([json.loads(x[0])['offerCount'] for x in traces],[0,1])
             self.assertIn(C.get(f'/api/v1/bookings/{code}/addon-revisions').status_code,(401,403))
 
+    def test_18_stale_paid_claim_recovers_without_repeating_provider_writes(self):
+        code=self.booking()
+        # Crash after provider confirms but before the local journal records proof.
+        with mock.patch.object(basket_checkout,'_record_confirm',side_effect=RuntimeError('simulated crash')):
+            self.assertEqual(self.checkout(code,providers=('hotel',)).status_code,500)
+        self.assertEqual(self.status(code),'PAID')
+        with sqlite3.connect(self.db_path) as con:
+            original=con.execute('SELECT owner FROM basket_orders WHERE booking_code=?',(code,)).fetchone()[0]
+            self.assertTrue(original)
+        path=f'/api/v1/bookings/{code}/addons/reconcile'
+        count=len(self.fake.calls)
+        self.assertEqual(C.post(path,headers=self.auth).json['status'],'PAID_CONFIRMING')
+        self.assertEqual(len(self.fake.calls),count)
+        with sqlite3.connect(self.db_path) as con:
+            con.execute("UPDATE basket_orders SET updated_at='2000-01-01T00:00:00' WHERE booking_code=?",(code,))
+        recovered=C.post(path,headers=self.auth).json
+        self.assertEqual(recovered['status'],'CONFIRMED')
+        self.assertEqual(recovered['order']['pendingAllocation'],0)
+        self.assertTrue(all(x[1]=='GET' for x in self.fake.calls[count:]))
+        with sqlite3.connect(self.db_path) as con:
+            con.row_factory=sqlite3.Row
+            line=basket_checkout.items(con,code)[0]
+            with self.assertRaises(basket_checkout.ClaimLost):
+                basket_checkout._item_update(con,code,line['item_id'],original,state='CONFIRM_FAILED')
+            self.assertEqual(basket_checkout.items(con,code)[0]['state'],'CONFIRMED')
+
+    def test_19_crash_after_hold_send_without_id_stays_unknown_no_retry(self):
+        code=self.booking()
+        original=self.fake.http
+        def lost_response(method,url,headers,body,timeout):
+            out=original(method,url,headers,body,timeout)
+            if method=='POST' and url.endswith('/holds'): raise SystemExit('simulated process loss')
+            return out
+        with mock.patch.object(addons,'_http',lost_response):
+            with self.assertRaises(SystemExit): self.checkout(code,providers=('hotel',))
+        with sqlite3.connect(self.db_path) as con:
+            con.execute("UPDATE basket_orders SET updated_at='2000-01-01T00:00:00' WHERE booking_code=?",(code,))
+        count=len(self.fake.calls)
+        out=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth).json
+        self.assertEqual(out['status'],'UNKNOWN_BEFORE_PAYMENT')
+        self.assertEqual(out['order']['paymentState'],'unpaid')
+        self.assertEqual(out['addons'][0]['state'],'HOLD_UNKNOWN')
+        self.assertEqual(len(self.fake.calls),count)
+        self.assertEqual(self.checkout(code,providers=('hotel',)).status_code,503)
+        self.assertEqual(len(self.fake.holds),1)
+
+    def test_20_unpaid_known_hold_reconciles_after_verified_expiry(self):
+        code=self.booking()
+        with mock.patch.object(basket_checkout,'_pay',side_effect=RuntimeError('simulated crash')):
+            self.assertEqual(self.checkout(code,providers=('hotel',)).status_code,500)
+        with sqlite3.connect(self.db_path) as con:
+            con.execute("UPDATE basket_orders SET updated_at='2000-01-01T00:00:00' WHERE booking_code=?",(code,))
+        h=next(iter(self.fake.holds.values()))
+        count=len(self.fake.calls)
+        first=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth).json
+        self.assertEqual(first['status'],'UNKNOWN_BEFORE_PAYMENT')
+        h['reservationState']='expired'
+        recovered=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth).json
+        self.assertEqual(recovered['status'],'REVIEW_REQUIRED')
+        self.assertEqual(recovered['addons'][0]['state'],'RELEASED')
+        self.assertTrue(all(x[1]=='GET' for x in self.fake.calls[count:]))
+        self.assertEqual(self.status(code),'PENDING')
+        self.assertEqual(C.post(f'/api/v1/bookings/{code}/cancel',headers=self.auth).status_code,200)
+
     def test_12_other_users_cannot_checkout(self):
         code = self.booking()
         r = C.post(f'/api/v1/bookings/{code}/checkout', json={'payment': {'method': 'qris'}, 'addons': []})
