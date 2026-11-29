@@ -30,6 +30,51 @@ class TestBookingEventFeed(unittest.TestCase):
     def insert(self, code='BOOK-1'):
         self.conn.execute('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)',
             (code, 12, '2027-01-01', 2, 'PENDING', 'Private name', 'private@example.test', '08000000000'))
+    def test_catalog_feed_is_transactional_and_separate_from_booking_feed(self):
+        self.conn.execute("CREATE TABLE destinations(id INTEGER PRIMARY KEY,region TEXT,name TEXT,description TEXT,photos TEXT,price_label TEXT,price INTEGER,price_max INTEGER,price_weekend INTEGER,daily_quota INTEGER)")
+        booking_events.install_catalog(self.conn)
+        booking_events.install_catalog(self.conn)
+        self.conn.commit()
+        path='/api/v1/interop/catalog-events'
+        headers={'Authorization':'Bearer '+self.token}
+        def catalog(query=''):
+            return self.client.get(path+query,headers=headers)
+        self.assertEqual(self.client.get(path).status_code,401)
+        for q in ('?after=-1','?limit=101','?after=+1','?after=9007199254740992'):
+            self.assertEqual(catalog(q).status_code,400)
+        sql="INSERT INTO destinations VALUES(1,'sleman','Test','Private detail','[]','label',100,200,150,50)"
+        self.conn.execute(sql)
+        self.conn.rollback()
+        self.assertEqual(catalog().json['events'],[])
+        self.conn.execute(sql)
+        self.conn.commit()
+        self.conn.execute("UPDATE destinations SET price=125 WHERE id=1")
+        self.conn.execute("UPDATE destinations SET daily_quota=40 WHERE id=1")
+        self.conn.execute("UPDATE destinations SET name='Changed' WHERE id=1")
+        self.conn.execute("UPDATE destinations SET price=125 WHERE id=1")
+        self.conn.commit()
+        self.conn.execute("UPDATE destinations SET price=999 WHERE id=1")
+        self.conn.rollback()
+        self.conn.execute("DELETE FROM destinations WHERE id=1")
+        self.conn.commit()
+        first=catalog('?limit=2')
+        self.assertEqual(first.headers.get('Cache-Control'),'no-store')
+        self.assertTrue(first.json['hasMore'])
+        second=catalog('?after='+str(first.json['nextCursor'])).json
+        self.assertFalse(second['hasMore'])
+        events=first.json['events']+second['events']
+        self.assertEqual([e['type'] for e in events],['catalog.created','catalog.changed','catalog.changed','catalog.changed','catalog.deleted'])
+        self.assertEqual([(e['priceChanged'],e['capacityChanged']) for e in events],[(True,True),(True,False),(False,True),(False,False),(True,True)])
+        self.assertTrue(all(e['eventId']=='wisata:catalog:'+str(e['sequence']) for e in events))
+        self.assertNotIn('Private detail',str(events))
+        self.assertEqual(catalog('?after='+str(second['nextCursor'])).json['events'],[])
+        self.assertEqual(catalog().json['events'],events)
+        self.assertEqual(self.feed().json['events'],[])
+        self.insert()
+        self.conn.commit()
+        self.assertEqual(len(self.feed().json['events']),1)
+        self.assertEqual(catalog().json['events'],events)
+
     def test_transaction_rollback_and_replay(self):
         self.insert()
         self.conn.rollback()
