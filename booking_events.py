@@ -227,8 +227,17 @@ def sync_peer(connection, peer):
         raise ValueError('Invalid next cursor')
     try:
         for event in normalized:
+            payload=json.dumps(event,separators=(',',':'))
             connection.execute("INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?) ON CONFLICT(scope,provider,sequence) DO NOTHING",
-                (scope,peer,event['sequence'],json.dumps(event,separators=(',',':'))))
+                (scope,peer,event['sequence'],payload))
+            # Another sync may have committed this sequence since our read.
+            # An identical replay is safe; a conflicting immutable event must
+            # reject the entire page rather than advance the cursor silently.
+            stored=connection.execute(
+                "SELECT payload FROM booking_event_inbox WHERE scope=? AND provider=? AND sequence=?",
+                (scope,peer,event['sequence'])).fetchone()
+            if stored is None or json.loads(stored['payload']) != event:
+                raise ValueError('Conflicting event replay')
         connection.commit()
     except Exception:
         connection.rollback()
