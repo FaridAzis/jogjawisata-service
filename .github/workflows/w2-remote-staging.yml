@@ -43,7 +43,8 @@ jobs:
           assert os.environ['TURSO_AUTH_TOKEN'], 'Staging token missing'
           tag = uuid.uuid4().hex
           a, b = token_hex(32), token_hex(32)
-          os.environ.update(PARTNER_KEYS=f'hotel:{a},transport:{b}', INTEROP_OFFER_SIGNING_KEY=token_hex(32), SECRET_KEY=token_hex(32))
+          # Do not create the application's default development admin on remote staging.
+          os.environ.update(PARTNER_KEYS=f'hotel:{a},transport:{b}', INTEROP_OFFER_SIGNING_KEY=token_hex(32), SECRET_KEY=token_hex(32), ADMIN_PASSWORD='', ADMIN_TOKEN=token_hex(32))
           env = dict(os.environ)
           day = (date.today() + timedelta(days=45)).isoformat()
           processes = {}
