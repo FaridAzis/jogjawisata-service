@@ -78,7 +78,10 @@ class TestBookingEventFeed(unittest.TestCase):
                 self.assertEqual(self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json['peers']['hotel']['status'],'ok')
             with patch.object(booking_events,'_read_page',return_value={'events':[{**event,'sequence':2,'eventId':'transport:2'}],'nextCursor':2,'hasMore':False}):
                 self.assertEqual(self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json['peers']['hotel']['status'],'unavailable')
-        data=self.client.get('/api/v1/admin/booking-events',headers=staff).json
+        with patch.dict(os.environ, {'BOOKING_EVENT_SCOPE':'staging'}):
+            data=self.client.get('/api/v1/admin/booking-events',headers=staff).json
+        with patch.dict(os.environ, {'BOOKING_EVENT_SCOPE':'production'}):
+            self.assertEqual(self.client.get('/api/v1/admin/booking-events',headers=staff).json['events'], [])
         self.assertEqual(len(data['events']),1)
         self.assertNotIn('Must not be retained',str(data))
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
