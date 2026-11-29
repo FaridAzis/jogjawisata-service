@@ -446,25 +446,33 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(5),'qty':1}).encode(),headers=headers)
     booking=json.load(urllib.request.urlopen(req))
     code=booking['code']
-    state={'failed':False,'request':None}
+    state={'failed':False,'request':None,'offer_requests':set(),'status_reads':0}
     def offer_route(route):
         p='hotel' if 'provider=hotel' in route.request.url else 'transport'
+        state['offer_requests'].add(p)
         offers=[{'offerId':p+'-'+str(i),'name':p+'-'+str(i),'totalPrice':100000*i,'remaining':2,'provider':p} for i in (1,2)]
         route.fulfill(status=200,json={'available':True,'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers})
     def addon_route(route):
+        state['status_reads']+=1
         route.fulfill(status=200,json={'status':'REVIEW_REQUIRED' if state['failed'] else 'NONE','order':{'paymentState':'unpaid'} if state['failed'] else None,'addons':[]})
     def checkout_route(route):
         state['request']=route.request.post_data_json
         state['failed']=True
         route.fulfill(status=409,json={'code':'BASKET_REVIEW_REQUIRED','message':'Belum dibayar. Pilih ulang.'})
-    page.route('**/api/v1/bookings/*/addon-offers?*',offer_route)
-    page.route('**/api/v1/bookings/*/addons',addon_route)
-    page.route('**/api/v1/bookings/*/checkout',checkout_route)
+    # The frontend uses /api, while direct setup uses /api/v1.
+    # Restrict both aliases to the disposable local booking.
+    import re
+    prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
+    page.route(re.compile(prefix+r'/addon-offers\?provider=(hotel|transport)$'),offer_route)
+    page.route(re.compile(prefix+r'/addons$'),addon_route)
+    page.route(re.compile(prefix+r'/checkout$'),checkout_route)
     page.goto(server+'/#/masuk')
     page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
     page.wait_for_function("location.hash !== '#/masuk'")
     page.evaluate("(code) => location.hash='#/bayar/'+code",code)
     page.wait_for_selector('.basket-offer')
+    assert state['offer_requests']=={'hotel','transport'}
+    assert state['status_reads']>=1
     page.locator('.basket-offer').nth(0).click()
     page.locator('.basket-offer').nth(1).click()
     assert page.locator('.basket-offer.selected').count()==2
@@ -475,6 +483,8 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     page.wait_for_selector('#payBasket:has-text("REVIEW_REQUIRED")')
     assert state['request'] is not None
     assert len(state['request']['addons'])==2
+    assert {a['offerId'] for a in state['request']['addons']}=={'hotel-1','hotel-2'}
+    assert state['status_reads']>=2
     assert page.is_disabled('#btnPayNow')
     assert page.locator('.eticket').count()==0
     assert not page.errors
