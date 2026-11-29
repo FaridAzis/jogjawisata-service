@@ -4,6 +4,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import webhooks
 import basket_checkout
+import booking_events
+import interop_monitor
 import integrations
 import db_turso
 
@@ -124,6 +126,8 @@ def init():
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_source_external_ref ON bookings(source, external_ref) WHERE external_ref IS NOT NULL")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
         basket_checkout.install(c)
+        booking_events.install(c)
+        interop_monitor.install(c)
         # Keep migration and seed in the same transaction.
         # Isi data awal (idempotent: hanya jika tabel kosong)
         if not c.execute('SELECT 1 FROM regions').fetchone():
@@ -188,13 +192,19 @@ def handle_exception(e):
 
 @app.before_request
 def assign_request_id():
-    g.request_id = request.headers.get('X-Request-Id') or str(uuid.uuid4())
-    app.logger.info(f"[{g.request_id}] {request.method} {request.path}")
+    g.request_id = str(uuid.uuid4())
+    interop_monitor.begin()
+    app.logger.info('[%s] %s %s',g.request_id,request.method,request.url_rule.rule if request.url_rule else 'unmatched')
 
 @app.after_request
 def handle_cors_and_request_id(response):
     req_id = getattr(g, 'request_id', None) or str(uuid.uuid4())
     response.headers['X-Request-Id'] = req_id
+    response.headers['X-Trace-ID'] = interop_monitor.trace_header() or req_id
+    if re.match(r'^/api(?:/v1)?/interop/',request.path):
+        interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner())
+    if getattr(g,'interop_records',[]) and (not IS_VERCEL or db_turso.is_durable()):
+        interop_monitor.flush(lambda: db_turso.connect(DB))
     
     cors_env = os.environ.get('CORS_ORIGINS', '').strip()
     origins = [o.strip() for o in cors_env.split(',') if o.strip()] if cors_env else []
@@ -827,13 +837,26 @@ def addon_offers(code):
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     provider = request.args.get('provider', '')
     if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
-    if provider not in addons.configured(): return jsonify({'provider': provider, 'available': False, 'offers': []})
+    revision=booking_events.revisions(db())[provider]
+    if provider not in addons.configured(): return jsonify({'provider': provider, 'available': False, 'offers': [],'revision':revision})
     d = db().execute('SELECT region FROM destinations WHERE id=?', (r['destination_id'],)).fetchone()
     try:
         offers = addons.recommend(r['visit_date'], d['region'] if d else '', provider)
     except (addons.Rejected, addons.Unknown):
-        return jsonify({'provider': provider, 'available': False, 'offers': []})
-    return jsonify({'provider': provider, 'available': True, 'regionId': 'diy:' + d['region'], 'offers': offers})
+        return jsonify({'provider': provider, 'available': False, 'offers': [],'revision':revision})
+    # Only acknowledge the revision sampled BEFORE the authoritative provider read.
+    # A concurrently received event causes another refresh, rather than being lost.
+    interop_monitor.record('out',provider,'availability_refresh',200,time.monotonic(),data={'offers':offers,'available':bool(offers),'nextCursor':revision})
+    response=jsonify({'provider':provider,'available':bool(offers),'regionId':'diy:' + d['region'],'offers':offers,'revision':revision})
+    response.headers['Cache-Control']='no-store';return response
+
+@api_bp.get('/bookings/<code>/addon-revisions')
+def addon_revisions(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    response=jsonify(revisions=booking_events.revisions(db()))
+    response.headers['Cache-Control']='no-store';return response
 
 @api_bp.get('/bookings/<code>/addons')
 def booking_addons(code):
@@ -1435,6 +1458,7 @@ def production_safety():
             return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
     return None
 
+booking_events.register(api_bp,db,admin_only)
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 

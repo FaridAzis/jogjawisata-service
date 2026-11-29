@@ -19,6 +19,8 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import time
+import interop_monitor
 from datetime import date, timedelta
 
 PROVIDERS = {
@@ -95,16 +97,20 @@ def _call(provider, method, path, key=None, body=None, query=None):
         raise Rejected(503, 'ADDON_NOT_CONFIGURED')
     url = base + '/api/v1/interop' + path + ('?' + urllib.parse.urlencode(query) if query else '')
     headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + token}
+    trace=interop_monitor.trace_header()
+    if trace: headers['X-Trace-ID']=trace
     if key:
         headers['Idempotency-Key'] = key
     if body is not None:
         headers['Content-Type'] = 'application/json'
+    started=time.monotonic()
+    op=interop_monitor.operation(method,path)
     try:
         status, data = _http(method, url, headers, body, 5)
-    except Unknown:
-        raise
     except Exception:
+        interop_monitor.record('out',provider,op,None,started,body or query,outcome='unavailable')
         raise Unknown('unreachable')
+    interop_monitor.record('out',provider,op,status,started,body or query,data,outcome='unavailable' if not isinstance(data,dict) else None)
     if 200 <= status < 300:
         if not isinstance(data, dict):
             raise Unknown('invalid json')
@@ -142,7 +148,7 @@ def recommend(visit_date, region_slug, provider, quantity=1):
         raise Unknown('invalid offers')
     for o in d['offers']:
         if isinstance(o,dict) and o.get('provider')==provider and isinstance(o.get('offerId'),str) and 0<len(o['offerId'])<=400 and o.get('regionId') == 'diy:' + region_slug and o.get('available') is True and type(o.get('totalPrice')) is int and 0<=o['totalPrice']<=1000000000:
-            out.append({k: o.get(k) for k in ('offerId', 'provider', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')})
+            out.append({k: o.get(k) for k in ('offerId', 'provider', 'resourceId', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')})
     return out
 
 
