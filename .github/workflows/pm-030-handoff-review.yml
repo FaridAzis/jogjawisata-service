@@ -1,0 +1,24 @@
+name: PM contract handoff — disposable fixtures only
+on:
+  push:
+    branches: [prep/pm-030-preflight]
+    paths:
+      - 'docs/pm-030-contract-handoff/**'
+      - '.github/workflows/pm-030-handoff-review.yml'
+permissions:
+  contents: read
+jobs:
+  candidate-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: docs/pm-030-contract-handoff/tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: node --check interop-contract-check.mjs && node --check optional-checks.mjs
+      - run: node --test candidate-fixtures.test.mjs
