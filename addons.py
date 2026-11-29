@@ -125,20 +125,23 @@ def check_ready(provider):
           and d.get('holdTtlMinutes') == 15 and PROVIDERS[provider]['entity'] in (d.get('entityTypes') or []))
     if not ok:
         raise Rejected(503, 'NOT_READY')
-    return d.get('paymentMode') == 'simulated'
+    return d.get('paymentSupported') is True and d.get('paymentMode') == 'simulated'
 
 
 def recommend(visit_date, region_slug, provider, quantity=1):
     """Recommendations are scoped: same region as the ticket's destination, dates around the visit."""
     if provider not in PROVIDERS or not region_slug:
         return []
-    check_ready(provider)
+    if not check_ready(provider):
+        raise Rejected(503, 'PAYMENT_NOT_SUPPORTED')
     d = _call(provider, 'GET', '/offers', query={
         'startDate': visit_date, 'endDate': _day(visit_date, 1), 'regionId': 'diy:' + region_slug,
         'entityType': PROVIDERS[provider]['entity'], 'quantity': 1, 'limit': 20})
     out = []
-    for o in d.get('offers') or []:
-        if o.get('regionId') == 'diy:' + region_slug and o.get('available') and isinstance(o.get('totalPrice'), int):
+    if d.get('provider') != provider or not isinstance(d.get('offers'),list):
+        raise Unknown('invalid offers')
+    for o in d['offers']:
+        if isinstance(o,dict) and o.get('provider')==provider and isinstance(o.get('offerId'),str) and 0<len(o['offerId'])<=400 and o.get('regionId') == 'diy:' + region_slug and o.get('available') is True and type(o.get('totalPrice')) is int and 0<=o['totalPrice']<=1000000000:
             out.append({k: o.get(k) for k in ('offerId', 'provider', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')})
     return out
 
