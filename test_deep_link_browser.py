@@ -422,7 +422,7 @@ def test_interop_trip_addons_displayed_on_payment_and_success(server, page):
 
     # Pilih metode pembayaran
     page.click('.pay-method[data-id="qris"]')
-    assert page.is_enabled('#btnPayNow')
+    page.wait_for_function("!document.querySelector('#btnPayNow').disabled")
     
     # Klik Saya Sudah Bayar
     page.click('#btnPayNow')
@@ -430,9 +430,51 @@ def test_interop_trip_addons_displayed_on_payment_and_success(server, page):
     
     # Pastikan di layar sukses pesanan berhasil memuat rencana perjalanan lengkap
     text = page.inner_text('body')
-    assert 'Pesanan Berhasil!' in text
+    assert 'Tiket wisata dibayar' in text
     assert 'Grand Hotel Jogja' in text
     assert 'Honda BeAT Gesit' in text
     success_trans_link = page.locator('.trip-addons-section a:has-text("Buka Rental di JogjaTrans")').get_attribute('href')
     assert success_trans_link == f'{TRANS_BASE}/reservasi?startDate={d}&endDate={nxt4}&vehicle=V20&withDriver=false'
+    assert not page.errors
+
+
+def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page):
+    """Browser-only provider response fixture; actual checkout safety is tested in test_addons.py."""
+    email=f'native{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Native','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(5),'qty':1}).encode(),headers=headers)
+    booking=json.load(urllib.request.urlopen(req))
+    code=booking['code']
+    state={'failed':False,'request':None}
+    def offer_route(route):
+        p='hotel' if 'provider=hotel' in route.request.url else 'transport'
+        offers=[{'offerId':p+'-'+str(i),'name':p+'-'+str(i),'totalPrice':100000*i,'remaining':2,'provider':p} for i in (1,2)]
+        route.fulfill(status=200,json={'available':True,'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers})
+    def addon_route(route):
+        route.fulfill(status=200,json={'status':'REVIEW_REQUIRED' if state['failed'] else 'NONE','order':{'paymentState':'unpaid'} if state['failed'] else None,'addons':[]})
+    def checkout_route(route):
+        state['request']=route.request.post_data_json
+        state['failed']=True
+        route.fulfill(status=409,json={'code':'BASKET_REVIEW_REQUIRED','message':'Belum dibayar. Pilih ulang.'})
+    page.route('**/api/v1/bookings/*/addon-offers?*',offer_route)
+    page.route('**/api/v1/bookings/*/addons',addon_route)
+    page.route('**/api/v1/bookings/*/checkout',checkout_route)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    page.evaluate("(code) => location.hash='#/bayar/'+code",code)
+    page.wait_for_selector('.basket-offer')
+    page.locator('.basket-offer').nth(0).click()
+    page.locator('.basket-offer').nth(1).click()
+    assert page.locator('.basket-offer.selected').count()==2
+    page.fill('#basketPhone','081234567890')
+    page.check('#basketConsent')
+    page.click('.pay-method[data-id="qris"]')
+    page.click('#btnPayNow')
+    page.wait_for_selector('#payBasket:has-text("REVIEW_REQUIRED")')
+    assert state['request'] is not None
+    assert len(state['request']['addons'])==2
+    assert page.is_disabled('#btnPayNow')
+    assert page.locator('.eticket').count()==0
     assert not page.errors
