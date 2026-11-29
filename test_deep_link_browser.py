@@ -536,3 +536,50 @@ def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(se
     assert page.is_enabled('#btnPayNow')
     assert state['pay_writes']==0
     assert not page.errors
+
+
+def test_partial_refund_receipt_preserves_confirmed_voucher(server,page):
+    """Browser fixture for paid partial basket; actual refund ledger tested in test_addons.py."""
+    import re
+    email=f'refund{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Refund','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(7),'qty':1}).encode(),headers=headers)
+    b=json.load(urllib.request.urlopen(req))
+    code=b['code']
+    req=urllib.request.Request(server+'/api/v1/bookings/'+code+'/pay',data=json.dumps({'method':'qris'}).encode(),headers=headers)
+    ticket=json.load(urllib.request.urlopen(req))
+    assert ticket['status']=='PAID'
+    prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
+    item='a'*32
+    state={'refunded':False,'writes':[]}
+    def basket_status():
+        refunded=300000 if state['refunded'] else 0
+        return {'status':'PARTIAL','order':{'orderId':code,'paymentState':'paid','recoveryAvailable':True,
+            'totalPrice':b['total']+1200000,'allocatedTotal':b['total']+900000,'pendingAllocation':300000-refunded,
+            'refundedTotal':refunded,'netPaidTotal':b['total']+1200000-refunded},
+            'addons':[{'itemId':'b'*32,'provider':'hotel','state':'CONFIRMED','paymentState':'paid','totalPrice':900000,'voucher':{'code':'HOTEL-QA-VOUCHER'},'refundEligible':False},
+            {'itemId':item,'provider':'transport','state':'CONFIRM_FAILED','paymentState':'unpaid','totalPrice':300000,'voucher':None,
+             'refundEligible':not state['refunded'],'refundState':'refunded' if refunded else 'none','refundAmount':refunded,'refundReference':'REF-QA-123'}]}
+    def status_route(route): route.fulfill(status=200,json=basket_status())
+    def refund_route(route):
+        state['writes'].append(route.request.post_data_json)
+        state['refunded']=True
+        route.fulfill(status=200,json=basket_status())
+    page.route(re.compile(prefix+r'/addons$'),status_route)
+    page.route(re.compile(prefix+r'/addons/refund$'),refund_route)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    page.evaluate("(code)=>location.hash='#/bayar/'+code",code)
+    page.wait_for_selector('#refundUnfulfilledBtn')
+    assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
+    page.click('#refundUnfulfilledBtn')
+    assert state['writes']==[]
+    page.check('#refundUnfulfilledConsent')
+    page.click('#refundUnfulfilledBtn')
+    page.wait_for_function("document.querySelector('#addonResult').innerText.includes('REF-QA-123')")
+    assert state['writes']==[{'itemIds':[item],'consent':True}]
+    assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
+    assert page.locator('#refundUnfulfilledBtn').count()==0
+    assert not page.errors

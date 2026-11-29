@@ -4185,7 +4185,7 @@
                 const current = await api(`/bookings/${encodeURIComponent(b.code)}/addons`);
                 if (_basket.code !== b.code) return;
                 if (current.order || current.status === 'LEGACY_REVIEW') {
-                    _basket.existing = current; _basket.loading = false; _basket.loaded = true; renderBasket(); return;
+                    _basket.existing = current; b.basketLinked=true; _basket.loading = false; _basket.loaded = true; renderBasket(); return;
                 }
             } catch (e) {
                 if (_basket.code !== b.code) return;
