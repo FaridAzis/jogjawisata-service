@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import worker from '../../hotel/src/worker.mjs';
+import {syncPeerEvents} from '../../hotel/src/booking-events.mjs';
 const file=process.env.HOTEL_QA_DB;
 assert.ok(file?.startsWith('/tmp/')||file?.startsWith('/home/runner/'));
 assert.ok(process.env.QA_OTHER?.startsWith('local-saga-fixture-only-'));
@@ -88,4 +89,48 @@ try{
  assert.deepEqual(trace.slice(mark).filter(t=>t.method==='POST').map(t=>[t.peer,t.path.split('/').at(-1)]),[['transport','holds'],['wisata','holds'],['transport','release']]);
  await stock(y,0);
  console.log('PASS actual second provider rejects, reverse release restores vehicle stock and room remains unpaid');
+ // Exercise the real Hotel consumer against the real provider HTTP feeds.
+ // Only its transport is adapted to exact loopback fixture addresses.
+ const eventEnv={DB:D1,BOOKING_EVENT_SCOPE:'staging',
+  BOOKING_EVENT_TRANSPORT_TOKEN:process.env.QA_EVENT_HOTEL_TRANSPORT,
+  BOOKING_EVENT_WISATA_TOKEN:process.env.QA_EVENT_HOTEL_WISATA};
+ const origins={
+  'https://jogjatrans-interop-02.jogjawisata.workers.dev':transport,
+  'https://jogjawisata-interop-staging.vercel.app':wisata
+ };
+ const localFetch=async(url,options)=>{
+  const u=new URL(url);
+  assert.ok(Object.hasOwn(origins,u.origin));
+  assert.equal(u.pathname,'/api/v1/interop/booking-events');
+  assert.equal(options.redirect,'error');
+  return fetch(origins[u.origin]+u.pathname+u.search,options);
+ };
+ for(const peer of ['transport','wisata']){
+  const credential=eventEnv['BOOKING_EVENT_'+peer.toUpperCase()+'_TOKEN'];
+  assert.ok(credential?.startsWith('local-event-fixture-'));
+  const base=peer==='transport'?transport:wisata;
+  const endpoint=base+'/api/v1/interop/booking-events?limit=1';
+  assert.equal((await fetch(endpoint,{redirect:'error'})).status,401);
+  assert.equal((await fetch(endpoint,{headers:{Authorization:'Bearer '+token},redirect:'error'})).status,401);
+  let last=0;
+  for(let page=0;page<10;page++){
+   const pulled=await syncPeerEvents(eventEnv,peer,localFetch);
+   assert.equal(pulled.status,'ok');
+   assert.ok(pulled.nextCursor>=last);
+   last=pulled.nextCursor;
+   if(!pulled.hasMore)break;
+   assert.ok(page<9,'Fixture event backlog exceeds limit');
+  }
+  assert.ok(last>0);
+  const stored=db.prepare('SELECT payload FROM booking_event_inbox WHERE scope=? AND provider=? ORDER BY sequence').all('staging',peer).map(r=>JSON.parse(r.payload));
+  assert.ok(stored.length>0);
+  assert.ok(stored.every(e=>e.provider===peer&&e.eventId===peer+':'+e.sequence));
+  assert.ok(stored.some(e=>e.paymentState==='paid'||e.status==='PAID'),'Expected actual paid booking event');
+  const replay=await syncPeerEvents(eventEnv,peer,localFetch);
+  assert.equal(replay.received,0);
+  assert.equal(replay.nextCursor,last);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM booking_event_inbox WHERE scope=? AND provider=?').get('staging',peer).n,stored.length);
+  console.log('PASS actual '+peer+' HTTP event feed -> Hotel durable inbox, scoped auth and cursor replay');
+ }
+ await stock(x,1);
 }finally{db.close();}
