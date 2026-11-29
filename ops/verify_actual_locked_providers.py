@@ -25,8 +25,8 @@ def run():
     # Only override the event origin map in this isolated test interpreter.
     booking_events._ORIGINS['staging']={'hotel':'http://127.0.0.1:8781','transport':'http://127.0.0.1:8782'}
     assert addons.check_ready('transport') is True
-    assert addons.check_ready('hotel') is False
-    print('PASS actual provider capability negotiation; hotel paid confirm unavailable, native checkout fails closed')
+    assert addons.check_ready('hotel') is True
+    print('PASS both actual providers advertise simulated paid confirmation')
     c=wisata.app.test_client()
     a=c.post('/api/v1/auth/register',json={'name':'Synthetic QA','email':'qa-'+token_hex(8)+'@example.test','password':'Synthetic-'+token_hex(12)})
     assert a.status_code in (200,201)
@@ -40,44 +40,54 @@ def run():
     code=ticket.json['code']
     base=f'/api/v1/bookings/{code}'
     hotel=c.get(base+'/addon-offers?provider=hotel',headers=auth).json
-    assert not hotel['available'] and hotel['offers']==[]
+    assert hotel['available'] and hotel['offers'], 'Actual hotel offers unavailable'
+    room=hotel['offers'][0]
+    assert room['locationVerified']
     before=c.get(base+'/addon-offers?provider=transport',headers=auth).json
     assert before['available'] and before['offers'], 'Actual transport offers unavailable'
     offer=before['offers'][0]
     assert not offer['locationVerified'], 'Unknown region must not be advertised as verified'
     payload={'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
-        'addons':[{'provider':'transport','offerId':offer['offerId'],'expectedTotalPrice':offer['totalPrice']}]}
+        'addons':[{'provider':'hotel','offerId':room['offerId'],'expectedTotalPrice':room['totalPrice']},{'provider':'transport','offerId':offer['offerId'],'expectedTotalPrice':offer['totalPrice']}]}
     result=c.post(base+'/checkout',json=payload,headers=auth)
     # Only safe diagnostic states, never contact or token values.
     data=result.json or {}
     print('Actual checkout status:',result.status_code,data.get('status'),[(i.get('provider'),i.get('state'),i.get('paymentState'),i.get('errorCode')) for i in data.get('addons',[])])
-    assert result.status_code==200 and data.get('status')=='CONFIRMED', 'Actual transport paid confirmation not verified'
-    item=result.json['addons'][0]
-    assert item['paymentState']=='paid' and item['voucher']['code']
-    persisted=addons._call('transport','GET','/holds/'+item['holdId'])
-    assert persisted.get('payment')=={'method':'simulated','reference':result.json['order']['paymentReference'],'amount':offer['totalPrice']}
-    assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
-    assert result.json['order']['allocatedTotal']==result.json['order']['totalPrice']
-    after=c.get(base+'/addon-offers?provider=transport',headers=auth).json
-    fresh=next((o for o in after['offers'] if o['resourceId']==offer['resourceId']),None)
-    assert (fresh['remaining'] if fresh else 0)==offer['remaining']-1, 'Actual stock must decrease exactly once'
+    assert result.status_code==200 and data.get('status')=='CONFIRMED', 'Actual three-service paid confirmation not verified'
+    lines={item['provider']:item for item in result.json['addons']}
+    assert set(lines)=={'hotel','transport'}
+    order=result.json['order']
+    assert order['allocatedTotal']==order['totalPrice']==ticket.json['total']+room['totalPrice']+offer['totalPrice']
+    assert order['pendingAllocation']==0
+    for peer,selected in [('hotel',room),('transport',offer)]:
+        item=lines[peer]
+        assert item['paymentState']=='paid' and item['voucher']['code']
+        persisted=addons._call(peer,'GET','/holds/'+item['holdId'])
+        assert persisted.get('payment')=={'method':'simulated','reference':order['paymentReference'],'amount':selected['totalPrice']}
+        assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
+    def assert_stock():
+        for peer,selected in [('hotel',room),('transport',offer)]:
+            after=c.get(base+'/addon-offers?provider='+peer,headers=auth).json
+            fresh=next((o for o in after['offers'] if o['resourceId']==selected['resourceId']),None)
+            assert (fresh['remaining'] if fresh else 0)==selected['remaining']-1, peer+' stock must decrease exactly once'
+    assert_stock()
     replay=c.post(base+'/checkout',json=payload,headers=auth)
-    assert replay.status_code==200 and replay.json['addons'][0]['voucher']==item['voucher']
-    again=c.get(base+'/addon-offers?provider=transport',headers=auth).json
-    next_offer=next((o for o in again['offers'] if o['resourceId']==offer['resourceId']),None)
-    assert (next_offer['remaining'] if next_offer else 0)==offer['remaining']-1
-    print('PASS actual Rust Transport native checkout from Wisata, verified paid voucher, stock and replay')
+    assert replay.status_code==200 and replay.json['addons']==result.json['addons']
+    assert replay.json['order']['paymentReference']==order['paymentReference']
+    assert_stock()
+    print('PASS actual three-service origin checkout, common payment reference, exact allocation, both vouchers, stock and replay')
     with sqlite3.connect(wisata.DB) as db:
         db.row_factory=sqlite3.Row
-        synced=booking_events.sync_peer(db,'transport')
-        assert synced['status']=='ok' and synced['received']>0
-        assert booking_events.revisions(db)['transport']>0
-        assert booking_events.sync_peer(db,'transport')['received']==0
-        assert db.execute("SELECT COUNT(*) FROM booking_event_inbox WHERE provider='transport'").fetchone()[0]>0
+        for peer in ('hotel','transport'):
+            synced=booking_events.sync_peer(db,peer)
+            assert synced['status']=='ok' and synced['received']>0
+            assert booking_events.revisions(db)[peer]>0
+            assert booking_events.sync_peer(db,peer)['received']==0
+            assert db.execute('SELECT COUNT(*) FROM booking_event_inbox WHERE provider=?',(peer,)).fetchone()[0]>0
     feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event})
     assert feed.status_code==200 and any(e['status']=='PAID' and e['resourceId']==str(dest) for e in feed.json['events'])
-    print('PASS actual Transport event HTTP feed -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
-    print('LIMIT: Hotel payment unsupported; pre-confirm hold event coverage and reverse consumer paths not established')
+    print('PASS actual Hotel and Transport HTTP event feeds -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
+    print('LIMIT: pre-confirm hold event coverage and reverse consumer paths not established; no remote HTTPS acceptance')
 
 if __name__=='__main__':
     run()

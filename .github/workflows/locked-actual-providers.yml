@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: 43c498acd7a415a52acdd49a4cd2e9014275c82e
+          ref: a6f37be6a3b13fe4062905d5765386a83f0fa039
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -67,7 +67,7 @@ jobs:
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/seed.sql
           HASH=$(printf %s "$QA_TOKEN" | sha256sum | cut -d' ' -f1)
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-wisata','$HASH','local');"
-          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
           PIDS+=($!)
           cd "$ROOT/transport"
           sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
