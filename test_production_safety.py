@@ -29,3 +29,10 @@ class TestProductionSafety(unittest.TestCase):
             r = app.app.test_client().get('/api/v1/readiness')
             self.assertEqual(r.status_code, 200)
             self.assertEqual(set(r.get_json()), {'service','contract','durableStorage','hotelPartnerConfigured','ready','simulation'})
+
+    def test_vercel_preview_cannot_initialize_shared_database(self):
+        with patch.object(app, 'IS_VERCEL', True), patch.dict('os.environ', {'VERCEL_ENV':'preview'}):
+            with self.assertRaisesRegex(RuntimeError,'isolated staging'):
+                app.verify_vercel_target()
+        with patch.object(app, 'IS_VERCEL', True), patch.dict('os.environ', {'VERCEL_ENV':'production'}):
+            app.verify_vercel_target()

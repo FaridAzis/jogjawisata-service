@@ -2677,6 +2677,8 @@
         function isAdmin() { return _state.user && _state.user.role === 'admin'; }
 
         async function route() {
+            clearInterval(_basketRefreshTimer);
+            clearInterval(_payTimer);
             const hash = location.hash || '#/';
             if (_inbound && !/^#\/(wisata\/\d+|masuk|daftar)$/.test(hash)) _inbound = null;
             window.scrollTo(0, 0);
@@ -3622,7 +3624,7 @@
                 return `
                     <div class="trip-addon-header">
                         <span class="trip-addon-title">🏨 ${esc(h.name)}</span>
-                        <span class="trip-addon-badge badge-selected">✓ Terpilih di JogjaStay</span>
+                        <span class="trip-addon-badge badge-selected">Pilihan rekomendasi · belum dipesan</span>
                     </div>
                     <div class="trip-addon-desc">
                         📍 ${esc(h.region || '')} | Mulai <strong>${fmt(h.price)}</strong> / malam.<br>
@@ -3658,7 +3660,7 @@
                 return `
                     <div class="trip-addon-header">
                         <span class="trip-addon-title">${icon} ${esc(v.name)}</span>
-                        <span class="trip-addon-badge badge-selected">✓ Terpilih di JogjaTrans</span>
+                        <span class="trip-addon-badge badge-selected">Pilihan rekomendasi · belum dipesan</span>
                     </div>
                     <div class="trip-addon-desc">
                         ⚙️ ${esc(v.transmission)} | 👥 ${v.seats} Kursi | <strong>${fmt(v.price)}</strong> / hari.<br>
@@ -3696,7 +3698,7 @@
                     <div class="trip-addon-item selected" style="margin-bottom:0">
                         <div class="trip-addon-header">
                             <span class="trip-addon-title">🏨 ${esc(h.name)}</span>
-                            <span class="trip-addon-badge badge-selected">✓ Terpilih di JogjaStay</span>
+                            <span class="trip-addon-badge badge-selected">Pilihan rekomendasi · belum dipesan</span>
                         </div>
                         <div class="trip-addon-desc">
                             📍 ${esc(h.region || '')} | Mulai <strong>${fmt(h.price)}</strong> / malam.<br>
@@ -3734,7 +3736,7 @@
                     <div class="trip-addon-item selected" style="margin-bottom:0">
                         <div class="trip-addon-header">
                             <span class="trip-addon-title">${icon} ${esc(v.name)}</span>
-                            <span class="trip-addon-badge badge-selected">✓ Terpilih di JogjaTrans</span>
+                            <span class="trip-addon-badge badge-selected">Pilihan rekomendasi · belum dipesan</span>
                         </div>
                         <div class="trip-addon-desc">
                             ⚙️ ${esc(v.transmission)} | 👥 ${v.seats} Kursi | <strong>${fmt(v.price)}</strong> / hari.<br>
@@ -3933,10 +3935,10 @@
           <span style="font-size:1.1rem">🧭</span>
           <span style="font-weight:700;font-size:0.875rem;color:var(--text)">Kelengkapan Perjalanan</span>
         </div>
-        <span style="font-size:0.725rem;background:rgba(200,98,42,0.12);color:var(--clr-primary);padding:2px 8px;border-radius:var(--r-full);font-weight:700">Mitra Tanpa Login</span>
+        <span style="font-size:0.725rem;background:rgba(200,98,42,0.12);color:var(--clr-primary);padding:2px 8px;border-radius:var(--r-full);font-weight:700">Navigasi mitra</span>
       </div>
       <p style="font-size:0.78rem;color:var(--text-3);margin-bottom:0.75rem;line-height:1.4">
-        Sebelum final pemesanan, Anda bisa memilih opsi hotel & rental kendaraan. Pembayaran hotel diselesaikan di JogjaStay dan kendaraan di JogjaTrans (aplikasi ini hanya memproses tiket wisata):
+        Tautan di bawah hanya untuk navigasi mitra dan transaksi terpisah. Untuk memasukkan hotel atau kendaraan ke satu pembayaran simulasi JogjaWisata, pilih penawaran reservasi langsung pada halaman pembayaran jika tersedia.
       </p>
       
       <div id="step3HotelBox" class="trip-addon-item ${h ? 'selected' : ''}">
@@ -4066,6 +4068,7 @@
         }
 
         function showSuccessScreen(b) {
+            if (b.status !== 'PAID') { toast('Pembayaran belum terverifikasi.', 'error'); return; }
             const unit = b.unit_price;
             app.innerHTML = `
     <div class="page-wrapper">
@@ -4077,8 +4080,8 @@
               <polyline points="10,18 15,24 26,12" stroke="#16a34a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="100" stroke-dashoffset="100" style="animation:drawCheck 0.6s ease 0.3s forwards"/>
             </svg>
           </div>
-          <h1 class="h1">Pesanan Berhasil!</h1>
-          <p style="color:var(--text-3);margin-top:0.5rem">Tiket Anda sudah siap</p>
+          <h1 class="h1">Tiket wisata dibayar</h1>
+          <p style="color:var(--text-3);margin-top:0.5rem">E-ticket wisata siap. Periksa status setiap layanan tambahan di bawah.</p>
         </div>
         <div class="eticket">
           <div class="eticket-top">
@@ -4091,7 +4094,7 @@
             <div class="eticket-row"><span class="eticket-label">Pemesan</span><span class="eticket-val">${esc(b.name)}</span></div>
             <div class="eticket-row"><span class="eticket-label">Jumlah Tiket</span><span class="eticket-val">${b.qty} tiket</span></div>
             <div class="eticket-row"><span class="eticket-label">Harga/tiket</span><span class="eticket-val">${fmt(unit)}</span></div>
-            <div class="eticket-row"><span class="eticket-label">Total Dibayar</span><span class="eticket-val" style="color:var(--clr-primary);font-size:1.1rem">${fmt(b.total)}</span></div>
+            <div class="eticket-row"><span class="eticket-label">Tiket wisata dibayar</span><span class="eticket-val" style="color:var(--clr-primary);font-size:1.1rem">${fmt(b.total)}</span></div>
           </div>
         </div>
 
@@ -4119,31 +4122,94 @@
            KERANJANG ADD-ON (hotel + kendaraan): satu pembayaran simulasi
            Rekomendasi hanya di wilayah dan tanggal tiket (dihitung server).
         ═══════════════════════════════════════════════════════ */
+        let _basketRefreshTimer = null;
+        let _basketPaying = false;
         const BASKET_LABEL = { hotel: { icon: '🏨', name: 'Hotel (JogjaStay)' }, transport: { icon: '🚗', name: 'Kendaraan (JogjaTrans)' } };
         let _basket = { code: null, loaded: false, loading: false, region: '', offers: { hotel: [], transport: [] }, available: { hotel: false, transport: false },
-            pick: { hotel: null, transport: null }, consent: false, phone: '' };
-        const basketPicks = () => ['hotel', 'transport'].filter(p => _basket.pick[p] !== null && _basket.offers[p][_basket.pick[p]]).map(p => [p, _basket.offers[p][_basket.pick[p]]]);
+            pick: { hotel: [], transport: [] }, consent: false, phone: '' };
+        const basketPicks = () => ['hotel', 'transport'].flatMap(p => _basket.pick[p].filter(i => _basket.offers[p][i]).map(i => [p, _basket.offers[p][i]]));
         const basketGrand = b => b.total + (b.status === 'PENDING' && _basket.code === b.code ? basketPicks().reduce((n, [, o]) => n + o.totalPrice, 0) : 0);
         function basketValidate() {
             if (!/^[-+ 0-9]{9,20}$/.test((_basket.phone || '').trim())) return 'Isi nomor telepon yang valid untuk reservasi add-on.';
             if (!_basket.consent) return 'Setujui pengiriman data kontak ke penyedia add-on.';
             return '';
         }
+        const offerIdentity = o => JSON.stringify([o.resourceId || o.offerId, o.period?.startDate || '', o.period?.endDate || '', o.totalPrice]);
+        function basketReviewNotice() {
+            return _basket.review ? '<div class="basket-note" role="alert" style="margin:0.5rem 0">Ketersediaan atau harga mitra berubah. Pilihan yang tidak lagi valid dihapus. Periksa kembali keranjang.<button type="button" class="btn btn-ghost btn-sm" id="ackBasketReview" onclick="ackBasketReview()">Saya sudah meninjau ulang</button></div>' : '';
+        }
+        window.ackBasketReview = function () { _basket.review=false; renderBasket(); };
+        async function refreshBasket(force=false) {
+            const b=_payState.booking, active=_basket;
+            if (!b || b.status!=='PENDING' || active.code!==b.code || active.loading || active.refreshing || active.existing || _basketPaying || !document.getElementById('payBasket')) return false;
+            active.refreshing=true;
+            const btn=document.getElementById('btnPayNow'); if(btn)btn.disabled=true;
+            let changed=false;
+            try {
+                let revisions={},catalogRevisions={};
+                try { const r=await api(`/bookings/${encodeURIComponent(b.code)}/addon-revisions`); revisions=r.revisions||{};catalogRevisions=r.catalogRevisions||{}; } catch(e) { force=true; }
+                if (_basket!==active || !document.getElementById('payBasket')) return false;
+                // Even without events, poll the actual provider periodically.
+                if (!force && Date.now()-(active.checkedAt||0)<60000 && ['hotel','transport'].every(p => (active.revisions?.[p]??0)===(revisions[p]??0) && (active.catalogRevisions?.[p]??0)===(catalogRevisions[p]??0))) return true;
+                const selected=basketPicks();
+                await Promise.all(['hotel','transport'].map(async p=>{
+                    let next=[];let revision=active.revisions?.[p]??0,catalogRevision=active.catalogRevisions?.[p]??0;
+                    try {
+                        const data=await api(`/bookings/${encodeURIComponent(b.code)}/addon-offers?provider=${p}`);
+                        if (data.available && Array.isArray(data.offers)) next=data.offers.slice(0,6);
+                        revision=data.revision??revision;catalogRevision=data.catalogRevision??catalogRevision;
+                    } catch(e) { /* unavailable means no offer can remain selected */ }
+                    if (_basket!==active) return;
+                    const picks=[];
+                    for (const [,old] of selected.filter(([peer])=>peer===p)) {
+                        const matches=next.map((o,i)=>offerIdentity(o)===offerIdentity(old)?i:-1).filter(i=>i>=0);
+                        if (matches.length===1 && !picks.includes(matches[0])) picks.push(matches[0]);
+                        else changed=true;
+                    }
+                    active.offers[p]=next; active.available[p]=next.length>0; active.pick[p]=picks;
+                    active.revisions[p]=revision;active.catalogRevisions[p]=catalogRevision;
+                }));
+                if (_basket!==active || !document.getElementById('payBasket')) return false;
+                active.checkedAt=Date.now();
+                if (changed) { active.review=true; active.consent=false; }
+                renderBasket();
+                return !active.review;
+            } finally { active.refreshing=false; if (_basket===active && _payState.method) selectPayMethod(_payState.method); }
+        }
+        window.refreshBasketOffers=async function(){ await refreshBasket(true); };
         async function loadBasket(b) {
             if (_basket.code === b.code && (_basket.loaded || _basket.loading)) { renderBasket(); return; }
             _basket = { code: b.code, loaded: false, loading: true, region: '', offers: { hotel: [], transport: [] }, available: { hotel: false, transport: false },
-                pick: { hotel: null, transport: null }, consent: false, phone: b.phone || '' };
+                pick: { hotel: [], transport: [] }, consent: false, phone: b.phone || '', revisions:{hotel:0,transport:0},catalogRevisions:{hotel:0,transport:0},checkedAt:0,review:false };
+            const active = _basket;
+            const currentView = () => _basket === active && _payState.booking === b && location.hash === `#/bayar/${b.code}` && !!document.getElementById('payBasket');
             renderBasket();
+            try {
+                const current = await api(`/bookings/${encodeURIComponent(b.code)}/addons`);
+                if (!currentView()) return;
+                if (current.order || current.status === 'LEGACY_REVIEW') {
+                    _basket.existing = current; b.basketLinked=true; _basket.loading = false; _basket.loaded = true; renderBasket(); return;
+                }
+            } catch (e) {
+                if (!currentView()) return;
+                _basket.existing = {status:'STATUS_UNAVAILABLE'}; _basket.loading = false; _basket.loaded = true; renderBasket(); return;
+            }
             await Promise.all(['hotel', 'transport'].map(async p => {
                 try {
                     const r = await api(`/bookings/${encodeURIComponent(b.code)}/addon-offers?provider=${p}`);
+                    if (!currentView()) return;
                     _basket.offers[p] = (r.offers || []).slice(0, 6);
                     _basket.available[p] = !!r.available && _basket.offers[p].length > 0;
+                    _basket.revisions[p]=r.revision??0;_basket.catalogRevisions[p]=r.catalogRevision??0;
                     if (r.regionId) _basket.region = r.regionId;
-                } catch (e) { _basket.available[p] = false; }
+                } catch (e) { if (currentView()) active.available[p] = false; }
             }));
-            _basket.loading = false; _basket.loaded = true;
-            if (_payState.booking && _payState.booking.code === b.code) renderBasket();
+            if (!currentView()) return;
+            _basket.loading = false; _basket.loaded = true; _basket.checkedAt=Date.now();
+            if (_payState.booking && _payState.booking.code === b.code) {
+                renderBasket(); clearInterval(_basketRefreshTimer);
+                _basketRefreshTimer=setInterval(()=>{ if (!document.getElementById('payBasket')) { clearInterval(_basketRefreshTimer); return; } refreshBasket().catch(()=>{}); },15000);
+            }
         }
         function basketImg(o) {
             return typeof o.imageUrl === 'string' && o.imageUrl.startsWith('https://') ? `<img src="${esc(o.imageUrl)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : '<img alt="" style="visibility:hidden">';
@@ -4154,19 +4220,31 @@
             const b = _payState.booking;
             if (!box || !b || _basket.code !== b.code) return;
             if (_basket.loading) { box.innerHTML = `<div class="basket-box"><div class="basket-note" style="margin:0">Memuat rekomendasi hotel dan kendaraan di wilayah tiketmu…</div></div>`; return; }
+            if (_basket.existing) {
+                const status = _basket.existing.status;
+                box.innerHTML = `<div class="basket-box"><strong>Status keranjang: ${esc(status)}</strong><p class="basket-note">${status === 'REVIEW_REQUIRED' ? 'Belum dibayar. Batalkan pesanan ini untuk memilih layanan kembali.' : 'Jangan membuat pembayaran baru. Muat ulang atau hubungi layanan pelanggan untuk pemeriksaan.'}</p></div>`;
+                if (_basket.existing.order?.recoveryAvailable && status!=='REVIEW_REQUIRED') {
+                    const recovery=document.createElement('button'); recovery.type='button'; recovery.className='btn btn-ghost btn-sm'; recovery.textContent='Periksa status provider';
+                    recovery.onclick=async()=>{ recovery.disabled=true; try { await api(`/bookings/${encodeURIComponent(b.code)}/addons/reconcile`,{method:'POST'}); _basket.loaded=false; await loadBasket(b); } catch(e) { toast('Status belum dapat diperiksa.','error'); recovery.disabled=false; } };
+                    box.appendChild(recovery);
+                }
+                if (legacy) legacy.style.display = 'none';
+                const btn = document.getElementById('btnPayNow'); if (btn) btn.disabled = true;
+                return;
+            }
             const any = _basket.available.hotel || _basket.available.transport;
-            if (!any) { box.innerHTML = ''; if (legacy) legacy.style.display = ''; return; }
+            if (!any) { box.innerHTML = '<div class="basket-note">Reservasi add-on langsung belum tersedia. Tiket wisata tetap dapat dipesan sendiri.</div>'+basketReviewNotice()+'<button type="button" class="btn btn-ghost btn-sm" onclick="refreshBasketOffers()">Perbarui ketersediaan</button>'; if (legacy) legacy.style.display = ''; if (_payState.method) selectPayMethod(_payState.method); return; }
             if (legacy) legacy.style.display = 'none';
             const regName = esc((_basket.region || '').replace('diy:', '').replace(/-/g, ' '));
             const groups = ['hotel', 'transport'].filter(p => _basket.available[p]).map(p => {
                 const L = BASKET_LABEL[p], sel = _basket.pick[p];
                 const items = _basket.offers[p].map((o, i) => `
-              <button type="button" class="basket-offer ${sel === i ? 'selected' : ''}" onclick="pickBasket('${p}',${i})" aria-pressed="${sel === i}">
+              <button type="button" class="basket-offer ${sel.includes(i) ? 'selected' : ''}" onclick="pickBasket('${p}',${i})" aria-pressed="${sel.includes(i)}">
                 ${basketImg(o)}
-                <span style="flex:1;min-width:0"><span class="basket-offer-name">${esc(o.name)}</span><br><span class="basket-offer-price">${fmt(o.totalPrice)}</span></span>
-                <span style="font-size:1.1rem">${sel === i ? '✓' : '+'}</span>
+                <span style="flex:1;min-width:0"><span class="basket-offer-name">${esc(o.name)}</span><br><span class="basket-offer-price">${fmt(o.totalPrice)}</span>${o.locationVerified===false?'<br><small>Wilayah layanan belum dikonfirmasi</small>':''}</span>
+                <span style="font-size:1.1rem">${sel.includes(i) ? '✓' : '+'}</span>
               </button>`).join('');
-                return `<div class="basket-group"><div class="basket-group-head"><span>${L.icon} ${L.name}</span>${sel !== null ? `<button type="button" class="btn btn-ghost btn-sm" onclick="pickBasket('${p}',null)">Hapus</button>` : ''}</div>${items}</div>`;
+                return `<div class="basket-group"><div class="basket-group-head"><span>${L.icon} ${L.name}</span>${sel.length > 0 ? `<button type="button" class="btn btn-ghost btn-sm" onclick="pickBasket('${p}',null)">Hapus</button>` : ''}</div>${items}</div>`;
             }).join('');
             const picks = basketPicks();
             const rows = picks.length ? `
@@ -4178,21 +4256,29 @@
               <input class="basket-field" id="basketPhone" type="tel" inputmode="tel" placeholder="Nomor telepon untuk reservasi add-on" value="${esc(_basket.phone)}" oninput="_basket.phone=this.value">
               <label class="basket-consent"><input type="checkbox" id="basketConsent" ${_basket.consent ? 'checked' : ''} onchange="_basket.consent=this.checked">
                 <span>Saya setuju nama, email, dan nomor telepon saya dikirim ke penyedia add-on yang saya pilih untuk reservasi ini.</span></label>
-              <div class="basket-note" style="margin-top:0.5rem">Dibayar sekali (simulasi, tanpa uang nyata). Bila penyedia tidak bisa menahan add-on, tiketmu tetap diproses tanpa add-on itu.</div>` : '';
+              <div class="basket-note" style="margin-top:0.5rem">Satu pembayaran simulasi. Jika salah satu layanan tidak dapat ditahan, pembayaran tidak dilanjutkan. Periksa ulang pesanan.</div>` : '';
             box.innerHTML = `<div class="basket-box">
               <div class="basket-title">🧺 Tambah ke pesanan ini</div>
-              <div class="basket-note">Hanya hotel dan kendaraan di wilayah ${regName} untuk tanggal kunjunganmu. Opsional.</div>
-              ${groups}${rows}</div>`;
+              <div class="basket-note">Penginapan sekitar ${regName} dan pilihan rental untuk tanggal kunjunganmu. Opsional, hingga 6 pilihan berbeda. Lokasi serah terima rental perlu diperiksa dengan penyedia.</div>
+              <button type="button" class="btn btn-ghost btn-sm" id="refreshBasketOffers" onclick="refreshBasketOffers()">Perbarui ketersediaan</button>${basketReviewNotice()}${groups}${rows}</div>`;
             const payBtn = document.getElementById('btnPayNow');
             if (payBtn) payBtn.textContent = picks.length ? `Bayar Keranjang (${fmt(basketGrand(b))})` : 'Saya Sudah Bayar';
             if (_payState.method) selectPayMethod(_payState.method);
         }
         window.pickBasket = function (provider, index) {
-            _basket.pick[provider] = (index === null || _basket.pick[provider] === index) ? null : index;
+            if (_basket.refreshing || _basketPaying || !['hotel','transport'].includes(provider)) return;
+            if (index === null) _basket.pick[provider] = [];
+            else if (_basket.pick[provider].includes(index)) _basket.pick[provider] = _basket.pick[provider].filter(i => i !== index);
+            else if (basketPicks().length < 6) _basket.pick[provider].push(index);
+            else { toast('Maksimal 6 layanan tambahan per keranjang.', 'info'); return; }
             renderBasket();
         };
         const ADDON_STATE = {
-            CONFIRMED: ['basket-state-ok', 'Terkonfirmasi, dibayar (simulasi)'],
+            CONFIRMED: ['basket-state-ok', 'Reservasi terkonfirmasi'],
+            NOT_STARTED: ['basket-state-warn', 'Belum dikirim'],
+            HOLD_IN_FLIGHT: ['basket-state-warn', 'Permintaan hold sedang diperiksa'],
+            HOLD_PENDING: ['basket-state-warn', 'Status hold belum pasti'],
+            RELEASE_PENDING: ['basket-state-warn', 'Pelepasan sedang diperiksa'],
             HOLD_FAILED: ['basket-state-warn', 'Tidak ikut: penyedia tidak bisa menahannya'],
             RELEASED: ['basket-state-warn', 'Dilepas, tidak ada tagihan'],
             CONFIRM_FAILED: ['basket-state-bad', 'Konfirmasi ditolak penyedia, hubungi penyedia'],
@@ -4210,16 +4296,26 @@
                 const r = await api(`/bookings/${encodeURIComponent(code)}/addons`);
                 if (!r.addons || !r.addons.length) return;
                 const rows = r.addons.map(a => {
-                    const st = ADDON_STATE[a.state] || ['basket-state-warn', a.state];
+                    const st = a.state === 'CONFIRMED' && a.paymentState !== 'paid' ? ['basket-state-warn', 'Reservasi terkonfirmasi; pembayaran belum terverifikasi'] : (ADDON_STATE[a.state] || ['basket-state-warn', a.state]);
                     const why = a.errorCode ? ` (${ADDON_REASON[a.errorCode] || a.errorCode})` : '';
                     const v = a.voucher && a.voucher.code ? `<div style="font-size:0.78rem;color:var(--text-3)">Kode voucher: <strong style="font-family:monospace">${esc(a.voucher.code)}</strong>${a.paymentState === 'paid' ? ' · dibayar (simulasi)' : ''}</div>` : '';
-                    return `<div class="basket-result-row"><div><div style="font-weight:700">${BASKET_LABEL[a.provider] ? BASKET_LABEL[a.provider].icon + ' ' + BASKET_LABEL[a.provider].name : esc(a.provider)}</div>${v}</div>
+                    return `<div class="basket-result-row"><div><div style="font-weight:700">${BASKET_LABEL[a.provider] ? BASKET_LABEL[a.provider].icon + ' ' + BASKET_LABEL[a.provider].name : esc(a.provider)}</div>${v}${a.refundState==='refunded' ? `<div class="basket-note">Refund simulasi: ${fmt(a.refundAmount)} · ${esc(a.refundReference)}</div>` : ''}</div>
                       <div style="text-align:right"><div class="${st[0]}">${st[1]}${esc(why)}</div><div style="font-size:0.78rem;color:var(--text-3)">${fmt(a.totalPrice)}</div></div></div>`;
                 }).join('');
-                const bad = r.addons.some(a => !['CONFIRMED', 'HOLD_FAILED', 'RELEASED'].includes(a.state));
-                el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${rows}
-                  ${bad ? '<div class="basket-note" style="margin-top:0.5rem">Ada add-on yang belum pasti. Tiket tidak dibatalkan otomatis; muat ulang halaman ini nanti atau hubungi penyedia dengan kode voucher.</div>' : ''}</div>`;
-            } catch (e) { /* the ticket itself is already shown; add-on status can be reloaded */ }
+                const bad = r.status !== 'CONFIRMED' || r.addons.some(a => a.state !== 'CONFIRMED' || a.paymentState !== 'paid');
+                const invoice = r.order ? `<div class="price-summary"><div class="price-row"><span>Pesanan induk</span><span>${esc(r.order.orderId)}</span></div><div class="price-row"><span>Status pesanan</span><span>${esc(r.status)}</span></div><div class="price-row"><span>Pembayaran simulasi</span><span>${esc(r.order.paymentState)}</span></div><div class="price-row"><span>Total keranjang</span><span>${fmt(r.order.totalPrice)}</span></div><div class="price-row"><span>Alokasi terverifikasi</span><span>${fmt(r.order.allocatedTotal)}</span></div><div class="price-row"><span>Alokasi menunggu</span><span>${fmt(r.order.pendingAllocation)}</span></div><div class="price-row"><span>Refund simulasi</span><span>${fmt(r.order.refundedTotal||0)}</span></div><div class="price-row"><span>Pembayaran bersih</span><span>${fmt(r.order.netPaidTotal??r.order.totalPrice)}</span></div></div>` : '';
+                el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${invoice}${rows}${bad && r.order && r.order.recoveryAvailable && r.status!=='REVIEW_REQUIRED' ? '<button type="button" class="btn btn-ghost btn-sm" id="reconcileBasket">Periksa status provider</button>' : ''}
+                  ${bad ? '<div class="basket-note" style="margin-top:0.5rem">Satu atau lebih layanan belum selesai. Jangan bayar ulang. Periksa status atau hubungi layanan pelanggan.</div>' : ''}</div>`;
+                const eligible=r.addons.filter(a=>a.refundEligible);
+                if(eligible.length){
+                    const section=document.createElement('div'); section.className='basket-note';
+                    section.innerHTML=`<label><input type="checkbox" id="refundUnfulfilledConsent"> Saya setuju mencatat refund simulasi untuk layanan gagal senilai ${fmt(eligible.reduce((n,a)=>n+a.totalPrice,0))}. Tiket dan layanan terkonfirmasi tetap berlaku.</label><br><button type="button" id="refundUnfulfilledBtn" class="btn btn-ghost btn-sm">Refund layanan gagal</button>`;
+                    el.appendChild(section);
+                    section.querySelector('#refundUnfulfilledBtn').onclick=async()=>{ const btn=section.querySelector('#refundUnfulfilledBtn'); if(!section.querySelector('#refundUnfulfilledConsent').checked){toast('Konfirmasi refund simulasi terlebih dahulu.','info');return;} btn.disabled=true;try{await api(`/bookings/${encodeURIComponent(code)}/addons/refund`,{method:'POST',body:JSON.stringify({itemIds:eligible.map(a=>a.itemId),consent:true})});await loadAddonResult(code);}catch(e){toast(e.data?.message||e.message,'error');btn.disabled=false;} };
+                }
+                const retry = document.getElementById('reconcileBasket');
+                if (retry) retry.addEventListener('click', async () => { retry.disabled=true; try { await api(`/bookings/${encodeURIComponent(code)}/addons/reconcile`, {method:'POST'}); await loadAddonResult(code); } catch(e) { toast('Status belum dapat diperiksa.', 'error'); retry.disabled=false; } });
+            } catch (e) { el.textContent = 'Status add-on belum dapat dimuat. Muat ulang untuk memeriksa status.'; }
         }
 
         /* ═══════════════════════════════════════════════════════════
@@ -4239,13 +4335,20 @@
 
         async function viewPayment(code) {
             clearInterval(_payTimer);
+            clearInterval(_basketRefreshTimer);
+            _payState = { booking: null, method: null, expired: false };
+            _basket = { code:null, offers:{hotel:[],transport:[]}, pick:{hotel:[],transport:[]}, consent:false, phone:'' };
             app.innerHTML = `<div class="page-wrapper"><div class="section" style="padding-top:calc(var(--nav-h)+2rem);max-width:560px"><div id="payRoot">${skeletonCard()}</div></div></div>`;
+            const root = document.getElementById('payRoot');
+            const active = () => root === document.getElementById('payRoot') && location.hash === `#/bayar/${code}`;
             try {
                 const b = await api(`/bookings/${code}`);
+                if (!active()) return;
                 _payState = { booking: b, method: null, expired: false };
                 renderPayment();
             } catch (e) {
-                document.getElementById('payRoot').innerHTML = `<div class="empty-state"><div class="empty-state-icon">⚠️</div><h3>Pesanan tidak ditemukan</h3><button class="btn btn-primary" style="margin-top:1rem" onclick="location.hash='#/pesanan'">Kembali ke Pesanan Saya</button></div>`;
+                if (!active()) return;
+                root.innerHTML = `<div class="empty-state"><div class="empty-state-icon">⚠️</div><h3>Pesanan tidak ditemukan</h3><button class="btn btn-primary" style="margin-top:1rem" onclick="location.hash='#/pesanan'">Kembali ke Pesanan Saya</button></div>`;
             }
         }
 
@@ -4264,9 +4367,11 @@
     <div style="text-align:center;padding:2rem 0">
       <div style="font-size:3rem;margin-bottom:1rem">⏰</div>
       <h2 class="h2" style="margin-bottom:0.5rem">Waktu Pembayaran Habis</h2>
-      <p style="color:var(--text-3);margin-bottom:1.5rem">Silakan buat pesanan baru.</p>
+      <p style="color:var(--text-3);margin-bottom:1.5rem">${b.basketLinked?'Periksa status keranjang sebelum membuat pesanan baru.':'Silakan buat pesanan baru.'}</p>
+      ${b.basketLinked?'<div id="addonResult" style="text-align:left"></div>':''}
       <button class="btn btn-primary" onclick="location.hash='#/pesanan'">Kembali ke Pesanan Saya</button>
     </div>`;
+                if(b.basketLinked)loadAddonResult(b.code);
                 return;
             }
             const isDiff = b.status === 'PAID' && b.pending_visit_date;
@@ -4299,10 +4404,10 @@
             <span style="font-size:1.1rem">🧭</span>
             <span style="font-weight:700;font-size:0.875rem;color:var(--text)">Kelengkapan Perjalanan (Mitra)</span>
           </div>
-          <span style="font-size:0.725rem;background:#e0f2fe;color:#0369a1;padding:2px 8px;border-radius:var(--r-full);font-weight:700">Mitra Tanpa Login</span>
+          <span style="font-size:0.725rem;background:#e0f2fe;color:#0369a1;padding:2px 8px;border-radius:var(--r-full);font-weight:700">Navigasi mitra</span>
         </div>
         <p style="font-size:0.78rem;color:var(--text-3);margin-bottom:0.6rem;line-height:1.4">
-          Sebelum menyelesaikan pembayaran tiket wisata, Anda dapat memilih atau membuka penginapan dan rental kendaraan di aplikasi masing-masing mitra:
+          Tautan rekomendasi ini hanya untuk navigasi tambahan. Pemesanan di website mitra merupakan transaksi terpisah, tidak termasuk dalam total checkout JogjaWisata.
         </p>
         <div style="display:flex;flex-direction:column;gap:0.5rem">
           <div id="payHotelSection">${renderPayHotelCard(b)}</div>
@@ -4352,7 +4457,7 @@
                 btn.style.background = active ? 'rgba(200,98,42,0.08)' : 'var(--bg)';
             });
             const payBtn = document.getElementById('btnPayNow');
-            if (payBtn) payBtn.disabled = false;
+            if (payBtn) payBtn.disabled = !!_basket.existing || !!_basket.loading || !!_basket.refreshing || !!_basket.review || _basketPaying;
             // Render instructions
             const instr = document.getElementById('payInstr');
             if (!instr) return;
@@ -4360,62 +4465,48 @@
             const amount = (b.status === 'PAID' && b.pending_visit_date) ? (b.due_amount || 0) : basketGrand(b);
             const method = PAY_METHODS.find(m => m.id === id);
             if (!method) { instr.innerHTML = ''; return; }
-            let body = '';
-            if (id === 'qris') {
-                const rnd = Math.random().toString(36).slice(2, 10).toUpperCase();
-                body = `
-      <div style="background:var(--bg);border:1.5px dashed var(--border);border-radius:var(--r-md);padding:1.25rem;text-align:center;margin-bottom:0.75rem">
-        <div style="width:140px;height:140px;margin:0 auto 0.75rem;background:#fff;border:2px solid var(--text);border-radius:8px;display:grid;grid-template-columns:repeat(7,1fr);grid-template-rows:repeat(7,1fr);gap:2px;padding:8px">
-          ${Array.from({length:49},(_,i)=>`<div style="background:${Math.random()>0.45?'#1a1612':'#fff'};border-radius:1px"></div>`).join('')}
-        </div>
-        <div style="font-family:monospace;font-size:0.85rem;color:var(--text-2)">QR Code SIMULASI ${rnd}</div>
-      </div>
-      <div style="font-size:0.875rem;color:var(--text-2);margin-bottom:0.5rem">Buka aplikasi pembayaran → Scan QR → Bayar <strong>${fmt(amount)}</strong></div>`;
-            } else if (id.startsWith('va_')) {
-                let va = '';
-                for (let i = 0; i < 16; i++) va += Math.floor(Math.random() * 10);
-                body = `
-      <div style="background:var(--bg);border:1.5px dashed var(--border);border-radius:var(--r-md);padding:1.25rem;text-align:center;margin-bottom:0.75rem">
-        <div style="font-size:0.8rem;color:var(--text-3);margin-bottom:0.25rem">Nomor Virtual Account</div>
-        <div style="font-family:monospace;font-size:1.3rem;font-weight:700;letter-spacing:0.05em;color:var(--clr-primary)">${va}</div>
-      </div>
-      <div style="font-size:0.875rem;color:var(--text-2);margin-bottom:0.5rem">Buka aplikasi ${method.label.replace('VA ','')} → Transfer/Virtual Account → Masukkan nomor di atas → Bayar <strong>${fmt(amount)}</strong></div>`;
-            } else {
-                body = `
-      <div style="background:var(--bg);border:1.5px dashed var(--border);border-radius:var(--r-md);padding:1.25rem;text-align:center;margin-bottom:0.75rem">
-        <div style="font-size:2rem;margin-bottom:0.25rem">${method.icon}</div>
-        <div style="font-weight:700">${method.label}</div>
-      </div>
-      <div style="font-size:0.875rem;color:var(--text-2);margin-bottom:0.5rem">Buka aplikasi ${method.label} → Bayar/Transfer → Bayar <strong>${fmt(amount)}</strong> ke Wisata Jogja (SIMULASI)</div>`;
-            }
-            instr.innerHTML = body;
+            instr.textContent = `Simulasi ${method.label}: ${fmt(amount)}. Tidak perlu membuka aplikasi pembayaran, memindai QR atau mentransfer uang.`;
         };
 
         window.doPay = async function (code) {
+            const view = _payState, basket = _basket;
+            let ownsPayment = false;
+            const currentView = () => _payState === view && _basket === basket && view.booking?.code === code && location.hash === `#/bayar/${code}` && !!document.getElementById('btnPayNow');
+            if (!currentView() || view.expired) return;
+            if (_basket.existing || _basket.loading || _basket.refreshing || _basket.review || _basketPaying) { toast('Periksa status keranjang terlebih dahulu.', 'info'); return; }
             if (!_payState.method) { toast('Pilih metode pembayaran dulu', 'error'); return; }
             const btn = document.getElementById('btnPayNow');
             if (btn) { btn.disabled = true; btn.classList.add('btn-loading'); }
             try {
+                if (basketPicks().length && !await refreshBasket(true)) { toast('Periksa kembali pilihan add-on.', 'info'); return; }
+                if (!currentView() || view.expired) return;
+                if (_basketPaying) return;
+                _basketPaying=true; ownsPayment=true; if (btn) btn.disabled=true;
                 if (basketPicks().length) {
                     const bad = basketValidate();
                     if (bad) { toast(bad, 'error'); if (btn) { btn.disabled = false; btn.classList.remove('btn-loading'); } return; }
                     const out = await api(`/bookings/${code}/checkout`, { method: 'POST', body: JSON.stringify({
                         payment: { method: _payState.method }, consent: true, customer: { phone: _basket.phone.trim() },
                         addons: basketPicks().map(([p, o]) => ({ provider: p, offerId: o.offerId, expectedTotalPrice: o.totalPrice })) }) });
+                    if (!currentView()) return;
                     clearInterval(_payTimer);
+                    if (!out.booking || out.booking.status !== 'PAID') throw new Error('Pembayaran belum terverifikasi. Periksa status pesanan.');
                     showSuccessScreen(out.booking);
-                    if (out.status !== 'CONFIRMED') toast('Sebagian add-on perlu dicek, lihat rinciannya di bawah tiket.', 'info', 6000);
+                    if (out.status !== 'CONFIRMED') toast('Pesanan belum selesai sepenuhnya. Periksa status per layanan di bawah tiket.', 'info', 6000);
                     return;
                 }
                 const res = await api(`/bookings/${code}/pay`, { method: 'POST', body: JSON.stringify({ method: _payState.method }) });
+                if (!currentView()) return;
                 clearInterval(_payTimer);
                 showSuccessScreen(res);
                 if (res.email_sent) toast(`Konfirmasi dikirim ke ${esc(res.email)}`, 'success');
             } catch (e) {
+                if (!currentView()) return;
                 toast(e.data && e.data.message ? e.data.message : e.message, 'error', 6000);
                 if (btn) { btn.disabled = false; btn.classList.remove('btn-loading'); }
                 if (e.status === 410) { _payState.expired = true; renderPayment(); }
-            }
+                else if (e.status === 409 || e.status === 503) { _basket.loaded = false; _basket.loading = false; await loadBasket(_payState.booking); }
+            } finally { if (ownsPayment) _basketPaying=false; if (btn) btn.classList.remove('btn-loading'); if (_payState.method && document.getElementById('btnPayNow')) selectPayMethod(_payState.method); }
         };
 
         window.cancelPayBooking = async function (code) {
@@ -4475,9 +4566,9 @@
             const photo = (b.destination?.name ? `/static/img/${b.destination_id || 1}-1.jpg` : '/static/img/1-1.jpg');
             let badge, actions = '';
             if (b.status === 'PAID' && !b.pending_visit_date) {
-                badge = '<span class="badge badge-paid">✓ Lunas</span>';
+                badge = b.basketLinked ? '<span class="badge badge-paid">✓ Tiket lunas · cek layanan</span>' : '<span class="badge badge-paid">✓ Lunas</span>';
                 const pct = b.refundable_percent;
-                actions = `
+                actions = b.basketLinked ? `<button class="btn btn-primary btn-sm" onclick="location.hash='#/bayar/${esc(b.code)}'">Detail pesanan & voucher</button>` : `
           <button class="btn btn-ghost btn-sm" onclick="showChangeModal('${esc(b.code)}', ${b.destination_id})">📅 Ubah tanggal</button>
           <button class="btn btn-sm" style="background:#fef3c7;color:#92400e" onclick="showRefundModal('${esc(b.code)}', ${b.total}, ${pct})">${pct}% Refund</button>`;
             } else if (b.status === 'PAID' && b.pending_visit_date) {
@@ -4491,7 +4582,7 @@
                 actions = `<span style="font-size:0.78rem;color:var(--text-3)">Refund: ${fmt(b.refund_amount)}</span>`;
             } else {
                 badge = '<span class="badge" style="background:#fee2e2;color:#b91c1c">⏰ Kedaluwarsa</span>';
-                actions = '';
+                actions = b.basketLinked ? `<button class="btn btn-ghost btn-sm" onclick="location.hash='#/bayar/${esc(b.code)}'">Periksa status keranjang</button>` : '';
             }
             return `
     <div class="ticket-card" id="tc-${esc(b.code)}">
@@ -4829,12 +4920,32 @@
       <button class="btn btn-primary" onclick="openDestModal()">+ Tambah Wisata</button>
     </div>
     <div class="admin-table-wrap"><div id="adminTable">${skeletonCard()}</div></div>
+    <section style="margin-top:2rem" aria-label="Interoperability Monitor"><div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap"><h2 class="h2">Interoperability Monitor</h2><div style="display:flex;gap:0.5rem;flex-wrap:wrap"><button type="button" class="btn btn-ghost btn-sm" onclick="loadInteropMonitor()">Muat ulang</button><button type="button" id="syncInteropEvents" class="btn btn-primary btn-sm" onclick="syncInteropEvents()">Sinkronkan event mitra</button></div></div><p style="color:var(--text-3);font-size:0.85rem;margin:0.5rem 0">Jejak komunikasi aktual, tanpa data kontak atau kredensial. Event bukan instruksi pengurangan stok.</p><div id="interopMonitor" aria-live="polite">Memuat...</div></section>
   </div></div>`;
             try {
                 _adminDests = await api('/destinations');
                 renderAdminTable();
             } catch (e) { showError(); }
+            loadInteropMonitor();
         }
+
+        window.loadInteropMonitor=async function(){
+            const el=document.getElementById('interopMonitor'); if(!el)return;
+            try{
+                const d=await api('/admin/interop-monitor'); if(!el.isConnected)return;
+                const counts=d.counts||{}, revisions=d.revisions||{},catalog=d.catalogRevisions||{};
+                const events=(rows,outgoing)=>rows.length?rows.map(e=>`<tr><td>${esc(outgoing?'wisata':e.provider)}</td><td>${esc(outgoing?e.event_type:e.type)}</td><td>${esc(outgoing?e.resource_id:e.resourceId)}</td><td>${esc(outgoing?e.visit_date:e.visitDate)}</td><td>${esc(e.quantity)}</td><td>${esc(outgoing?e.previous_status||'—':e.previousStatus||'—')} → ${esc(e.status)}</td></tr>`).join(''):'<tr><td colspan="6">Belum ada event tercatat.</td></tr>';
+                const trace=(d.traces||[]).map(t=>`<tr><td>${esc(t.occurred_at)}</td><td>${esc(t.source)} → ${esc(t.target)}</td><td>${esc(t.operation)}</td><td>${esc(t.http_status??'—')} / ${esc(t.outcome)}</td><td>${esc(t.duration_ms)} ms</td><td><details><summary>${esc(t.trace_id)}</summary><p>Request: ${esc(t.request_id)}<br>Transaction ref: ${esc(t.transaction_ref||'—')}</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({request:t.request_summary,response:t.response_summary},null,2))}</pre></details></td></tr>`).join('');
+                const eventTable=(rows,out)=>`<div class="admin-table-wrap"><table><thead><tr><th>Provider</th><th>Event</th><th>Produk</th><th>Tanggal</th><th>Jumlah</th><th>Perubahan status</th></tr></thead><tbody>${events(rows,out)}</tbody></table></div>`;
+                const catalogRows=(d.incomingCatalogEvents||[]).map(e=>`<tr><td>${esc(e.provider)}</td><td>${esc(e.type)}</td><td>${esc(e.resourceId)}</td><td>${esc(e.priceChanged?'Ya':'Tidak')}</td><td>${esc(e.capacityChanged?'Ya':'Tidak')}</td><td>${esc(e.occurredAt)}</td></tr>`).join('');
+                el.innerHTML=`<div class="price-summary"><div class="price-row"><span>Komunikasi berhasil</span><strong>${esc(counts.success||0)}</strong></div><div class="price-row"><span>Ditolak / tidak tersedia</span><strong>${esc((counts.rejected||0)+(counts.unavailable||0))}</strong></div><div class="price-row"><span>Cursor Hotel / Transport</span><strong>${esc(revisions.hotel||0)} / ${esc(revisions.transport||0)}</strong></div><div class="price-row"><span>Cursor katalog Hotel / Transport</span><strong>${esc(catalog.hotel||0)} / ${esc(catalog.transport||0)}</strong></div><div class="price-row"><span>Komunikasi nonaktif</span><strong>${esc(counts.disabled||0)}</strong></div></div><h3 class="h3">Event masuk</h3>${eventTable(d.incomingEvents||[],false)}<h3 class="h3" style="margin-top:1rem">Event keluar</h3>${eventTable(d.outgoingEvents||[],true)}<h3 class="h3" style="margin-top:1rem">Event perubahan katalog masuk</h3><div class="admin-table-wrap"><table><thead><tr><th>Provider</th><th>Event</th><th>Produk</th><th>Harga berubah</th><th>Kapasitas berubah</th><th>UTC</th></tr></thead><tbody>${catalogRows||'<tr><td colspan="6">Belum ada event katalog.</td></tr>'}</tbody></table></div><h3 class="h3" style="margin-top:1rem">Communication trace</h3><div class="admin-table-wrap"><table><thead><tr><th>Waktu UTC</th><th>Komunikasi</th><th>Operasi</th><th>HTTP / hasil</th><th>Durasi</th><th>Trace dan ringkasan</th></tr></thead><tbody>${trace||'<tr><td colspan="6">Belum ada komunikasi tercatat.</td></tr>'}</tbody></table></div>`;
+            }catch(e){ if(el.isConnected)el.textContent='Monitor tidak dapat dimuat. Coba muat ulang.'; }
+        };
+        window.syncInteropEvents=async function(){
+            const btn=document.getElementById('syncInteropEvents');if(btn)btn.disabled=true;
+            try{const r=await api('/admin/booking-events/sync',{method:'POST'});const c=await api('/admin/catalog-events/sync',{method:'POST'});const summary=(x)=>Object.entries(x.peers||{}).map(([p,v])=>p+': '+v.status+(v.hasMore?' (masih ada halaman)':'')).join(' · ');toast('Booking: '+summary(r)+' | Katalog: '+summary(c),'info');await loadInteropMonitor();}
+            catch(e){toast('Sinkronisasi belum berhasil.','error');}finally{if(btn)btn.disabled=false;}
+        };
 
         function renderAdminTable() {
             const el = document.getElementById('adminTable');

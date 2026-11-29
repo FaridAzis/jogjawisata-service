@@ -3,6 +3,9 @@ import hashlib, hmac, json, os, random, re, sqlite3, string, time, uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import webhooks
+import basket_checkout
+import booking_events
+import interop_monitor
 import integrations
 import db_turso
 
@@ -122,6 +125,10 @@ def init():
             c.execute("ALTER TABLE bookings ADD COLUMN offer_id TEXT")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_source_external_ref ON bookings(source, external_ref) WHERE external_ref IS NOT NULL")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
+        basket_checkout.install(c)
+        booking_events.install(c)
+        booking_events.install_catalog(c)
+        interop_monitor.install(c)
         # Keep migration and seed in the same transaction.
         # Isi data awal (idempotent: hanya jika tabel kosong)
         if not c.execute('SELECT 1 FROM regions').fetchone():
@@ -186,13 +193,19 @@ def handle_exception(e):
 
 @app.before_request
 def assign_request_id():
-    g.request_id = request.headers.get('X-Request-Id') or str(uuid.uuid4())
-    app.logger.info(f"[{g.request_id}] {request.method} {request.path}")
+    g.request_id = str(uuid.uuid4())
+    interop_monitor.begin()
+    app.logger.info('[%s] %s %s',g.request_id,request.method,request.url_rule.rule if request.url_rule else 'unmatched')
 
 @app.after_request
 def handle_cors_and_request_id(response):
     req_id = getattr(g, 'request_id', None) or str(uuid.uuid4())
     response.headers['X-Request-Id'] = req_id
+    response.headers['X-Trace-ID'] = interop_monitor.trace_header() or req_id
+    if re.match(r'^/api(?:/v1)?/interop/',request.path):
+        interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner())
+    if getattr(g,'interop_records',[]) and (not IS_VERCEL or db_turso.is_durable()):
+        interop_monitor.flush(lambda: db_turso.connect(DB))
     
     cors_env = os.environ.get('CORS_ORIGINS', '').strip()
     origins = [o.strip() for o in cors_env.split(',') if o.strip()] if cors_env else []
@@ -634,7 +647,8 @@ def destination_hotels(id):
 # ── Pemesanan ───────────────────────────────────────────────────────────────────
 def booking(row):
     b = dict(row); v = date.fromisoformat(b['visit_date']); days = (v - date.today()).days
-    b['refundable_percent'] = refund_percent(days) if b['status'] == 'PAID' else 0
+    b['basketLinked']=basket_checkout.linked(db(),b['code'])
+    b['refundable_percent'] = refund_percent(days) if b['status'] == 'PAID' and not b['basketLinked'] else 0
     b['destination'] = db().execute('SELECT name, region FROM destinations WHERE id=?', (b['destination_id'],)).fetchone()
     b['destination'] = dict(b['destination']) if b['destination'] else None
     if 'source' not in b or b['source'] is None:
@@ -755,12 +769,12 @@ PAYMENT_METHODS = {'qris', 'va_bca', 'va_bni', 'va_mandiri', 'gopay', 'ovo', 'da
 def settle_pending(r, code, method):
     """The one simulated payment of a PENDING ticket booking. Returns (booking_json, None) or (None, error_response)."""
     if r['expires_at'] and r['expires_at'] < now_iso():
-        db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=?", (now_iso(), code))
+        db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=? AND status='PENDING' AND expires_at < ?", (now_iso(), code, now_iso()))
         db().commit()
         return None, err('Waktu pembayaran habis', 410)
     now = now_iso()
-    cur = db().execute("UPDATE bookings SET status='PAID', paid_at=?, payment_method=?, updated_at=? WHERE code=? AND status='PENDING' AND expires_at > ?",
-        (now, method, now, code, now))
+    cur = db().execute("UPDATE bookings SET status='PAID', paid_at=?, payment_method=?, updated_at=? WHERE code=? AND status='PENDING' AND expires_at > ? AND NOT EXISTS (SELECT 1 FROM basket_orders WHERE booking_code=?) AND NOT EXISTS (SELECT 1 FROM addon_orders WHERE booking_code=?)",
+        (now, method, now, code, now, code, code))
     db().commit()
     if cur.rowcount != 1:
         return None, err('Status pesanan berubah; muat ulang pesanan.', 409)
@@ -786,6 +800,7 @@ def pay_booking(code):
         return err('Metode pembayaran tidak valid')
     # Kasus PENDING (booking baru)
     if r['status'] == 'PENDING':
+        if basket_checkout.linked(db(),code): return err('Gunakan status keranjang; pembayaran tiket terpisah tidak diizinkan',409,'BASKET_EXISTS')
         b_resp, e = settle_pending(r, code, method)
         if e: return e
         return jsonify(b_resp)
@@ -824,73 +839,113 @@ def addon_offers(code):
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     provider = request.args.get('provider', '')
     if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
-    if provider not in addons.configured(): return jsonify({'provider': provider, 'available': False, 'offers': []})
+    revision=booking_events.revisions(db())[provider]
+    catalog_revision=booking_events.catalog_revisions(db())[provider]
+    started=time.monotonic()
+    def respond(offers, outcome, region=None):
+        # Preserve the existing customer API while distinguishing a verified
+        # empty catalogue from a failed read in staff communication evidence.
+        data={'provider':provider,'available':bool(offers),'offers':offers,'revision':revision,'catalogRevision':catalog_revision}
+        if region: data['regionId']='diy:'+region
+        interop_monitor.record('out',provider,'availability_refresh',
+            200 if outcome=='success' else None,started,
+            data={'offers':offers,'available':bool(offers),'nextCursor':revision},outcome=outcome)
+        response=jsonify(data)
+        response.headers['Cache-Control']='no-store'
+        return response
+    if provider not in addons.configured():
+        return respond([], 'disabled')
     d = db().execute('SELECT region FROM destinations WHERE id=?', (r['destination_id'],)).fetchone()
+    if not d or not d['region']:
+        return respond([], 'unavailable')
     try:
-        offers = addons.recommend(r['visit_date'], d['region'] if d else '', provider)
+        offers = addons.recommend(r['visit_date'], d['region'], provider)
     except (addons.Rejected, addons.Unknown):
-        return jsonify({'provider': provider, 'available': False, 'offers': []})
-    return jsonify({'provider': provider, 'available': True, 'regionId': 'diy:' + d['region'], 'offers': offers})
+        return respond([], 'unavailable')
+    # Only acknowledge the revision sampled BEFORE the authoritative provider read.
+    # A concurrently received event causes another refresh, rather than being lost.
+    return respond(offers, 'success', d['region'])
+
+@api_bp.get('/bookings/<code>/addon-revisions')
+def addon_revisions(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()))
+    response.headers['Cache-Control']='no-store';return response
 
 @api_bp.get('/bookings/<code>/addons')
 def booking_addons(code):
-    """Status of the add-ons of this booking (read only, from our own journal; no provider call)."""
-    import addons
-    expire_stale()
-    r = one(code)
-    if not r: return err('Booking tidak ditemukan', 404)
-    if not can_modify_booking(r): return err('Akses ditolak', 403)
-    conn = db()
-    return jsonify({'code': code, 'addons': [addons.public(x) for x in addons.list_orders(conn, code)]})
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    return jsonify({'code':code, **basket_checkout.result(db(),code)})
+
+@api_bp.post('/bookings/<code>/addons/reconcile')
+def reconcile_basket(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    return jsonify({'code':code, **basket_checkout.reconcile(db(),code,now_iso)})
+
+@api_bp.post('/bookings/<code>/addons/refund')
+def refund_unfulfilled_addons(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    b=request.get_json(silent=True)
+    requested=b.get('itemIds') if isinstance(b,dict) else None
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not isinstance(i,str) or not re.fullmatch(r'[0-9a-f]{32}',i) for i in requested) or len(set(requested))!=len(requested) or b.get('consent') is not True:
+        return err('Pilih layanan gagal dan konfirmasi refund simulasi',400,'INVALID_REFUND_REQUEST')
+    out,error=basket_checkout.refund_unfulfilled(db(),code,requested,now_iso)
+    if error: return jsonify({**out,'code':error,'message':'Refund belum dapat dicatat. Status gagal dan belum dibayar harus diverifikasi oleh provider.'}),409
+    return jsonify(out)
 
 @api_bp.post('/bookings/<code>/checkout')
 def checkout_basket(code):
-    """One basket: ticket + optional hotel/vehicle add-ons, ONE simulated payment (no money moves)."""
+    """Origin owns one simulated payment; never silently drop selected services."""
     import addons
     expire_stale()
-    r = one(code)
-    if not r: return err('Booking tidak ditemukan', 404)
-    if not can_modify_booking(r): return err('Akses ditolak', 403)
-    b = request.get_json(silent=True) or {}
-    method = (b.get('payment') or {}).get('method', '')
-    if method not in PAYMENT_METHODS: return err('Metode pembayaran tidak valid')
-    reqs = b.get('addons') or []
-    if not isinstance(reqs, list) or len(reqs) > len(addons.PROVIDERS): return err('addons tidak valid')
-    seen, clean = set(), []
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    if (r['source'] or 'web')!='web': return err('Pesanan partner dikelola origin',409)
+    b=request.get_json(silent=True)
+    if not isinstance(b,dict) or not isinstance(b.get('payment'),dict):
+        return err('Format checkout tidak valid')
+    method=b['payment'].get('method')
+    if not isinstance(method,str) or method not in PAYMENT_METHODS: return err('Metode pembayaran tidak valid')
+    reqs=b.get('addons',[])
+    if not isinstance(reqs,list) or not 1<=len(reqs)<=basket_checkout.MAX_ITEMS:
+        return err('Pilih 1 sampai 6 add-on atau gunakan pembayaran tiket saja')
+    seen=set();clean=[]
     for a in reqs:
-        if not isinstance(a, dict) or a.get('provider') not in addons.PROVIDERS or a['provider'] in seen: return err('addons tidak valid')
-        if not isinstance(a.get('offerId'), str) or not a['offerId'] or len(a['offerId']) > 400: return err('offerId tidak valid')
-        if not isinstance(a.get('expectedTotalPrice'), int) or isinstance(a.get('expectedTotalPrice'), bool) or a['expectedTotalPrice'] < 0: return err('expectedTotalPrice tidak valid')
-        seen.add(a['provider']); clean.append({'provider': a['provider'], 'offerId': a['offerId'], 'expectedTotalPrice': a['expectedTotalPrice']})
-    if clean and b.get('consent') is not True: return err('Persetujuan pengiriman data kontak wajib untuk add-on', 400, 'CONSENT_REQUIRED')
-    if any(a['provider'] not in addons.configured() for a in clean): return err('Add-on belum tersedia', 503, 'ADDON_NOT_CONFIGURED')
-    conn = db()
-    addons.ensure(conn)
-    # Replay of a finished basket sends nothing.
-    if r['status'] == 'PAID':
-        rows = addons.list_orders(conn, code)
-        if not rows: return err('Booking sudah dibayar', 409)
-        if any(x['state'] in ('HELD', 'CONFIRM_PENDING', 'CONFIRM_UNKNOWN') for x in rows):
-            # Paid already; finish the confirms with the same keys (provider replays), never a new hold or key.
-            status, items = addons.run_checkout(conn, code, [{'provider': x['provider'], 'offerId': x['offer_id'], 'expectedTotalPrice': x['expected_total']} for x in rows],
-                                                {}, now_iso(), lambda: None)
-            return jsonify({'booking': booking(one(code)), 'addons': items, 'status': status})
-        return jsonify({'booking': booking(r), 'addons': [addons.public(x) for x in rows], 'status': 'REPLAY'})
-    if r['status'] != 'PENDING': return err('Booking tidak dapat dibayar', 409)
-    customer = {'name': r['name'], 'phone': (b.get('customer') or {}).get('phone') or r['phone'] or '', 'email': r['email']}
-    settled = {}
-    def pay_main():
-        resp, e = settle_pending(r, code, method)
-        if e: raise PermissionError('main booking expired')
-        settled['b'] = resp
-    try:
-        status, items = addons.run_checkout(conn, code, clean, customer, now_iso(), pay_main)
-    except PermissionError:
-        return err('Waktu pembayaran habis', 410)
-    if status == 'UNKNOWN' and 'b' not in settled:
-        return jsonify({'status': 'UNKNOWN', 'booking': booking(one(code)), 'addons': items,
-                        'message': 'Status add-on belum pasti; belum ada pembayaran. Ulangi permintaan yang sama.'}), 503
-    return jsonify({'booking': settled.get('b') or booking(one(code)), 'addons': items, 'status': status}), 200
+        if not isinstance(a,dict) or not isinstance(a.get('provider'),str) or a['provider'] not in addons.PROVIDERS:
+            return err('Provider tidak valid')
+        offer=a.get('offerId');price=a.get('expectedTotalPrice')
+        if not isinstance(offer,str) or not offer or len(offer)>400 or (a['provider'],offer) in seen:
+            return err('Offer tidak valid atau duplikat')
+        if type(price) is not int or not 0<=price<=1000000000: return err('expectedTotalPrice tidak valid')
+        seen.add((a['provider'],offer));clean.append({'provider':a['provider'],'offerId':offer,'expectedTotalPrice':price})
+    if b.get('consent') is not True: return err('Persetujuan pengiriman data kontak wajib',400,'CONSENT_REQUIRED')
+    contact=b.get('customer',{})
+    if not isinstance(contact,dict): return err('Kontak tidak valid')
+    phone=contact.get('phone') or r['phone'] or ''
+    if not isinstance(phone,str) or not re.fullmatch(r'[-+ 0-9]{9,20}',phone.strip()):
+        return err('Nomor telepon reservasi tidak valid')
+    # Resume/status must remain available even if a provider's configuration changes.
+    if not basket_checkout.order(db(),code) and any(a['provider'] not in addons.configured() for a in clean):
+        return err('Add-on belum tersedia',503,'ADDON_NOT_CONFIGURED')
+    customer={'name':r['name'],'phone':phone.strip(),'email':r['email']}
+    out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso)
+    if error:
+        return jsonify({**out,'code':error,'message':'Pesanan berbeda, tidak aktif, atau membutuhkan pemeriksaan; tidak ada pembayaran baru.'}),409
+    out['booking']=booking(one(code))
+    if out['status']=='REVIEW_REQUIRED':
+        return jsonify({**out,'code':'BASKET_REVIEW_REQUIRED','message':'Add-on tidak dapat ditahan sesuai pilihan. Belum dibayar. Batalkan pesanan ini dan pilih ulang.'}),409
+    if out['status'] in ('PREPARING','UNKNOWN_BEFORE_PAYMENT','PAID_CONFIRMING','RECOVERING'):
+        return jsonify({**out,'code':'BASKET_PROCESSING','message':'Status keranjang belum pasti. Jangan buat pembayaran baru; periksa status pesanan.'}),503
+    return jsonify(out)
 
 @api_bp.post('/bookings/<code>/cancel')
 def cancel_booking(code):
@@ -899,9 +954,14 @@ def cancel_booking(code):
     if not r: return err('Booking tidak ditemukan', 404)
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     if r['status'] != 'PENDING': return err('Hanya pesanan menunggu pembayaran yang dapat dibatalkan', 409)
-    db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE code=?", (now_iso(), code))
-    db().commit()
-    return jsonify(booking(db().execute('SELECT * FROM bookings WHERE code=?', (code,)).fetchone()))
+    conn=db()
+    conn.execute('BEGIN IMMEDIATE')
+    if not basket_checkout.safe_to_cancel(conn,code):
+        conn.rollback(); return err('Keranjang sedang diproses atau perlu rekonsiliasi',409,'BASKET_EXISTS')
+    cur=conn.execute("UPDATE bookings SET status='EXPIRED',updated_at=? WHERE code=? AND status='PENDING'",(now_iso(),code))
+    conn.commit()
+    if cur.rowcount!=1: return err('Status pesanan berubah',409)
+    return jsonify(booking(one(code)))
 
 @api_bp.put('/bookings/<code>')
 def update_booking(code):
@@ -909,6 +969,7 @@ def update_booking(code):
     if not r: return err('Booking tidak ditemukan', 404)
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     if r['status'] != 'PAID': return err('Booking tidak dapat diubah', 409)
+    if basket_checkout.linked(db(),code): return err('Perubahan keranjang lintas provider memerlukan rekonsiliasi',409,'BASKET_EXISTS')
     b = request.get_json(silent=True) or {}
     # Hanya visit_date yang boleh dikirim
     extra = set(b.keys()) - {'visit_date'}
@@ -965,6 +1026,7 @@ def refund(code):
     if not r: return err('Booking tidak ditemukan', 404)
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     if r['status'] != 'PAID': return err('Booking sudah dibatalkan / di-refund', 409)
+    if basket_checkout.linked(db(),code): return err('Refund keranjang lintas provider memerlukan rekonsiliasi',409,'BASKET_EXISTS')
     pct = refund_percent((date.fromisoformat(r['visit_date']) - date.today()).days)
     if pct == 0: return err('Refund tidak tersedia pada hari kunjungan atau setelahnya', 422)
     amount = r['total'] * pct // 100; reason = (request.get_json(silent=True) or {}).get('reason', '')
@@ -981,6 +1043,7 @@ def refund(code):
 @api_bp.delete('/bookings/<code>')
 def delete_booking(code):
     if not admin_only(): return err('Akses ditolak', 403)
+    if basket_checkout.linked(db(),code): return err('Jurnal keranjang tidak boleh dihapus',409,'BASKET_EXISTS')
     db().execute('DELETE FROM bookings WHERE code=?', (code,)); db().commit(); return '', 204
 
 # ── Partner Endpoints ───────────────────────────────────────────────────────────
@@ -1424,9 +1487,18 @@ def production_safety():
             return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
     return None
 
+booking_events.register(api_bp,db,admin_only)
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
 
+def verify_vercel_target():
+    # The ordinary project preview has previously shared the production database.
+    # Deny preview imports BEFORE init() can migrate or write to that database.
+    # Use the dedicated, separately configured staging project for HTTPS acceptance.
+    if IS_VERCEL and os.getenv('VERCEL_ENV') == 'preview':
+        raise RuntimeError('Shared-project preview runtime disabled; use isolated staging')
+
+verify_vercel_target()
 if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
     raise RuntimeError('Persistent database and secure session key required on Vercel')
 init()

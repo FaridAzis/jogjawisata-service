@@ -1,0 +1,231 @@
+import os
+import sqlite3
+import unittest
+from unittest.mock import patch
+from flask import Flask, Blueprint
+import booking_events
+
+class TestBookingEventFeed(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(':memory:')
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute('CREATE TABLE bookings(code TEXT PRIMARY KEY,destination_id INTEGER,visit_date TEXT,qty INTEGER,status TEXT,name TEXT,email TEXT,phone TEXT)')
+        booking_events.install(self.conn)
+        booking_events.install(self.conn)
+        self.conn.execute('CREATE TABLE catalog_event_inbox(scope TEXT NOT NULL,provider TEXT NOT NULL,sequence INTEGER NOT NULL,payload TEXT NOT NULL,received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(scope,provider,sequence))')
+        booking_events.interop_monitor.install(self.conn)
+        self.conn.commit()
+        app = Flask(__name__)
+        bp = Blueprint('events', __name__)
+        booking_events.register(bp, lambda: self.conn, lambda: booking_events.request.headers.get('X-Test-Staff')=='yes')
+        app.register_blueprint(bp, url_prefix='/api/v1')
+        self.client = app.test_client()
+        self.token = 'local-event-fixture-only-hotel-123456789'
+        self.config = patch.dict(os.environ, {'BOOKING_EVENT_FEED_KEYS': 'hotel:' + self.token})
+        self.config.start()
+    def tearDown(self):
+        self.config.stop()
+        self.conn.close()
+    def feed(self, query=''):
+        return self.client.get('/api/v1/interop/booking-events' + query, headers={'Authorization': 'Bearer ' + self.token})
+    def insert(self, code='BOOK-1'):
+        self.conn.execute('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)',
+            (code, 12, '2027-01-01', 2, 'PENDING', 'Private name', 'private@example.test', '08000000000'))
+    def test_catalog_feed_is_transactional_and_separate_from_booking_feed(self):
+        self.conn.execute("CREATE TABLE destinations(id INTEGER PRIMARY KEY,region TEXT,name TEXT,description TEXT,photos TEXT,price_label TEXT,price INTEGER,price_max INTEGER,price_weekend INTEGER,daily_quota INTEGER)")
+        booking_events.install_catalog(self.conn)
+        booking_events.install_catalog(self.conn)
+        self.conn.commit()
+        path='/api/v1/interop/catalog-events'
+        headers={'Authorization':'Bearer '+self.token}
+        def catalog(query=''):
+            return self.client.get(path+query,headers=headers)
+        self.assertEqual(self.client.get(path).status_code,401)
+        for q in ('?after=-1','?limit=101','?after=+1','?after=9007199254740992'):
+            self.assertEqual(catalog(q).status_code,400)
+        sql="INSERT INTO destinations VALUES(1,'sleman','Test','Private detail','[]','label',100,200,150,50)"
+        self.conn.execute(sql)
+        self.conn.rollback()
+        self.assertEqual(catalog().json['events'],[])
+        self.conn.execute(sql)
+        self.conn.commit()
+        self.conn.execute("UPDATE destinations SET price=125 WHERE id=1")
+        self.conn.execute("UPDATE destinations SET daily_quota=40 WHERE id=1")
+        self.conn.execute("UPDATE destinations SET name='Changed' WHERE id=1")
+        self.conn.execute("UPDATE destinations SET price=125 WHERE id=1")
+        self.conn.commit()
+        self.conn.execute("UPDATE destinations SET price=999 WHERE id=1")
+        self.conn.rollback()
+        self.conn.execute("DELETE FROM destinations WHERE id=1")
+        self.conn.commit()
+        first=catalog('?limit=2')
+        self.assertEqual(first.headers.get('Cache-Control'),'no-store')
+        self.assertTrue(first.json['hasMore'])
+        second=catalog('?after='+str(first.json['nextCursor'])).json
+        self.assertFalse(second['hasMore'])
+        events=first.json['events']+second['events']
+        self.assertEqual([e['type'] for e in events],['catalog.created','catalog.changed','catalog.changed','catalog.changed','catalog.deleted'])
+        self.assertEqual([(e['priceChanged'],e['capacityChanged']) for e in events],[(True,True),(True,False),(False,True),(False,False),(True,True)])
+        self.assertTrue(all(e['eventId']=='wisata:catalog:'+str(e['sequence']) for e in events))
+        self.assertNotIn('Private detail',str(events))
+        self.assertEqual(catalog('?after='+str(second['nextCursor'])).json['events'],[])
+        self.assertEqual(catalog().json['events'],events)
+        self.assertEqual(self.feed().json['events'],[])
+        self.insert()
+        self.conn.commit()
+        self.assertEqual(len(self.feed().json['events']),1)
+        self.assertEqual(catalog().json['events'],events)
+
+    def test_catalog_consumer_independent_cursor_and_validation(self):
+        event={'eventId':'hotel:catalog:1','sequence':1,'provider':'hotel','type':'catalog.changed',
+               'resourceId':'R1','priceChanged':True,'capacityChanged':False,
+               'occurredAt':'2026-11-29T06:00:00.000Z','private':'discard'}
+        path='/api/v1/admin/catalog-events/sync'
+        staff={'X-Test-Staff':'yes'}
+        self.assertEqual(self.client.post(path).status_code,401)
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_HOTEL_TOKEN':self.token,
+                                   'BOOKING_EVENT_TRANSPORT_TOKEN':'','CATALOG_EVENT_SYNC_ENABLED':'true'}):
+            with patch.object(booking_events,'_read_catalog_page',return_value={'events':[event],'nextCursor':1,'hasMore':False}):
+                self.assertEqual(self.client.post(path,headers=staff).json['peers']['hotel']['status'],'ok')
+            self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],1)
+            self.assertEqual(booking_events.revisions(self.conn)['hotel'],0)
+            self.assertNotIn('discard',self.conn.execute('SELECT payload FROM catalog_event_inbox').fetchone()[0])
+            with patch.object(booking_events,'_read_catalog_page',return_value={'events':[],'nextCursor':1,'hasMore':False}) as read:
+                self.assertEqual(booking_events.sync_catalog_peer(self.conn,'hotel')['received'],0)
+                self.assertEqual(read.call_args.args[2],1)
+            invalid={**event,'sequence':2,'eventId':'hotel:catalog:2','priceChanged':1}
+            with patch.object(booking_events,'_read_catalog_page',return_value={'events':[invalid],'nextCursor':2,'hasMore':False}):
+                self.assertEqual(self.client.post(path,headers=staff).json['peers']['hotel']['status'],'unavailable')
+            self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],1)
+            monitor=self.client.get('/api/v1/admin/interop-monitor',headers=staff).json
+            self.assertEqual(monitor['catalogRevisions']['hotel'],1)
+            self.assertEqual(len(monitor['incomingCatalogEvents']),1)
+            self.assertEqual(monitor['incomingCatalogEvents'][0]['eventId'],'hotel:catalog:1')
+            self.assertNotIn('discard',str(monitor['incomingCatalogEvents']))
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production','CATALOG_EVENT_SYNC_ENABLED':'false'}):
+            self.assertEqual(booking_events.catalog_revisions(self.conn)['hotel'],0)
+            self.assertEqual(booking_events.sync_catalog_peer(self.conn,'hotel')['status'],'disabled')
+
+    def test_transaction_rollback_and_replay(self):
+        self.insert()
+        self.conn.rollback()
+        self.assertEqual(self.feed().json['events'], [])
+        self.insert()
+        self.conn.commit()
+        self.conn.execute("UPDATE bookings SET status='PAID' WHERE code='BOOK-1'")
+        self.conn.commit()
+        self.conn.execute("UPDATE bookings SET status='PAID' WHERE code='BOOK-1'")
+        self.conn.commit()
+        events = self.feed().json['events']
+        self.assertEqual([e['status'] for e in events], ['PENDING','PAID'])
+        self.assertEqual(self.feed().json['events'], events)
+        self.assertEqual(self.feed('?after='+str(events[-1]['sequence'])).json['events'], [])
+        self.assertNotIn('Private name', str(events))
+        self.assertNotIn('private@example.test', str(events))
+        self.assertNotIn('08000000000', str(events))
+        self.assertNotIn('BOOK-1', str(events))
+    def test_auth_and_cursor(self):
+        self.assertEqual(self.client.get('/api/v1/interop/booking-events').status_code,401)
+        self.assertEqual(self.feed('?after=-1').status_code,400)
+        self.assertEqual(self.feed('?limit=101').status_code,400)
+        self.insert()
+        self.insert('BOOK-2')
+        self.conn.commit()
+        first = self.feed('?limit=1').json
+        self.assertTrue(first['hasMore'])
+        second = self.feed('?limit=1&after='+str(first['nextCursor'])).json
+        self.assertFalse(second['hasMore'])
+        self.assertNotEqual(first['events'][0]['eventId'],second['events'][0]['eventId'])
+        with patch.dict(os.environ, {'BOOKING_EVENT_FEED_KEYS':''}):
+            self.assertEqual(self.feed().status_code,401)
+
+    def test_inbox_peer_sync_replay_and_failed_page(self):
+        event={'eventId':'hotel:1','sequence':1,'provider':'hotel','type':'booking.created','resourceId':'R1',
+               'visitDate':'2027-01-01','endDate':'2027-01-03','quantity':1,'status':'confirmed',
+               'occurredAt':'2026-11-29T06:00:00.000Z','customerName':'Must not be retained'}
+        page={'events':[event],'nextCursor':1,'hasMore':False}
+        self.assertEqual(self.client.get('/api/v1/admin/booking-events').status_code,401)
+        staff={'X-Test-Staff':'yes'}
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_HOTEL_TOKEN':self.token,'BOOKING_EVENT_TRANSPORT_TOKEN':''}):
+            with patch.object(booking_events,'_read_page',return_value=page) as fetch:
+                result=self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json
+                self.assertEqual(result['peers']['hotel']['status'],'ok')
+                self.assertEqual(fetch.call_args.args[0],booking_events._ORIGINS['staging']['hotel'])
+            with patch.object(booking_events,'_read_page',return_value={'events':[],'nextCursor':1,'hasMore':False}):
+                self.assertEqual(self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json['peers']['hotel']['status'],'ok')
+            with patch.object(booking_events,'_read_page',return_value={'events':[{**event,'sequence':2,'eventId':'transport:2'}],'nextCursor':2,'hasMore':False}):
+                self.assertEqual(self.client.post('/api/v1/admin/booking-events/sync',headers=staff).json['peers']['hotel']['status'],'unavailable')
+        with patch.dict(os.environ, {'BOOKING_EVENT_SCOPE':'staging'}):
+            data=self.client.get('/api/v1/admin/booking-events',headers=staff).json
+        with patch.dict(os.environ, {'BOOKING_EVENT_SCOPE':'production'}):
+            self.assertEqual(self.client.get('/api/v1/admin/booking-events',headers=staff).json['events'], [])
+        self.assertEqual(len(data['events']),1)
+        self.assertNotIn('Must not be retained',str(data))
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
+
+
+    def test_concurrent_event_replay_rejects_conflict_without_partial_page(self):
+        import json
+        def event(seq, status='confirmed'):
+            return {'eventId':'hotel:'+str(seq),'sequence':seq,'provider':'hotel',
+                    'type':'booking.changed','resourceId':'R1','visitDate':'2027-01-01',
+                    'quantity':1,'status':status,'occurredAt':'2026-11-29T06:00:00.000Z'}
+
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging',
+                                   'BOOKING_EVENT_HOTEL_TOKEN':self.token}):
+            def conflicting_page(origin, token, after):
+                self.assertEqual(after,0)
+                # Simulate a competing sync committing the same sequences
+                # after this sync read its cursor but before its HTTP returned.
+                for seq in (1,2):
+                    self.conn.execute('INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?)',
+                        ('staging','hotel',seq,json.dumps(event(seq))))
+                self.conn.commit()
+                return {'events':[event(1),event(2,'cancelled'),event(3)],
+                        'nextCursor':3,'hasMore':False}
+            with patch.object(booking_events,'_read_page',side_effect=conflicting_page):
+                with self.assertRaisesRegex(ValueError,'Conflicting event replay'):
+                    booking_events.sync_peer(self.conn,'hotel')
+            self.assertEqual(booking_events.revisions(self.conn)['hotel'],2)
+            rows=self.conn.execute('SELECT payload FROM booking_event_inbox ORDER BY sequence').fetchall()
+            self.assertEqual([json.loads(r['payload']) for r in rows],[event(1),event(2)])
+
+            def identical_page(origin, token, after):
+                self.assertEqual(after,2)
+                self.conn.execute('INSERT INTO booking_event_inbox(scope,provider,sequence,payload) VALUES(?,?,?,?)',
+                    ('staging','hotel',3,json.dumps(event(3))))
+                self.conn.commit()
+                return {'events':[event(3),event(4)],'nextCursor':4,'hasMore':False}
+            with patch.object(booking_events,'_read_page',side_effect=identical_page):
+                result=booking_events.sync_peer(self.conn,'hotel')
+            self.assertEqual(result['nextCursor'],4)
+            self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM booking_event_inbox').fetchone()[0],4)
+
+    def test_scheduler_has_separate_auth_and_revision_is_scope_isolated(self):
+        secret='scheduler-local-only-test-key-123456789'
+        event={'eventId':'transport:3','sequence':3,'provider':'transport','type':'booking.changed','resourceId':'V-1',
+               'visitDate':'2027-01-01','quantity':1,'status':'cancelled','occurredAt':'2026-11-29T06:00:00.000Z'}
+        path='/api/v1/internal/booking-events/sync'
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_SYNC_SECRET':secret,'BOOKING_EVENT_TRANSPORT_TOKEN':self.token,'BOOKING_EVENT_HOTEL_TOKEN':''}):
+            self.assertEqual(self.client.post(path,headers={'Authorization':'Bearer '+self.token}).status_code,401)
+            with patch.object(booking_events,'_read_page',return_value={'events':[event],'nextCursor':3,'hasMore':False}):
+                self.assertEqual(self.client.post(path,headers={'Authorization':'Bearer '+secret}).json['peers']['transport']['status'],'ok')
+            self.assertEqual(booking_events.revisions(self.conn),{'hotel':0,'transport':3})
+            self.assertEqual(self.client.get('/api/v1/admin/interop-monitor').status_code,401)
+            snapshot=self.client.get('/api/v1/admin/interop-monitor',headers={'X-Test-Staff':'yes'}).json
+            self.assertEqual(snapshot['revisions']['transport'],3)
+            self.assertEqual(len(snapshot['incomingEvents']),1)
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production'}):
+            self.assertEqual(booking_events.revisions(self.conn),{'hotel':0,'transport':0})
+
+    def test_itinerary_feed_auth_and_delete_event(self):
+        other='local-itinerary-event-token-123456789'
+        with patch.dict(os.environ,{'BOOKING_EVENT_FEED_KEYS':'hotel:'+self.token+',itinerary:'+other}):
+            self.insert()
+            self.conn.commit()
+            self.conn.execute("DELETE FROM bookings WHERE code='BOOK-1'")
+            self.conn.commit()
+            r=self.client.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+other})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual([e['status'] for e in r.json['events']],['PENDING','CANCELLED'])
+            self.assertEqual(r.json['events'][-1]['previousStatus'],'PENDING')

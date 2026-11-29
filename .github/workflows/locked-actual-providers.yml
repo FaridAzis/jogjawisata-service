@@ -1,0 +1,128 @@
+name: Locked checkout - actual local providers
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  saga:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wisata
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FaridAzis/jogjastay-hotel-service
+          ref: fa6e8c9295db528e99c7fc4c004c3373ff6f73b8
+          path: hotel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FaridAzis/jogjatrans-service
+          ref: 30bb939cf1b38873faf7f7b5fbb3e2ed282b6e84
+          path: transport
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install local test dependencies
+        run: |
+          pip install -r wisata/requirements.txt
+          (cd hotel && npm ci --no-audit --no-fund)
+          (cd transport && npm install --no-audit --no-fund && cargo install worker-build --version 0.8.7 --locked && worker-build --release)
+      - name: Start all actual provider implementations on loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          STATE=$(mktemp -d "$ROOT/.locked-local-state.XXXXXX")
+          PIDS=()
+          cleanup() {
+            for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+            rm -rf "$STATE"
+          }
+          trap cleanup EXIT
+          export QA_TOKEN=local-saga-fixture-only-partner-0123456789
+          export QA_OTHER=local-saga-fixture-only-other-0123456789
+          export QA_TRANS=local-saga-fixture-only-transport-0123456789
+          export QA_EVENT=local-event-fixture-wisata-only-123456789
+          export QA_EVENT_HOTEL_TRANSPORT=local-event-fixture-hotel-to-transport-123456789
+          export QA_EVENT_HOTEL_WISATA=local-event-fixture-hotel-to-wisata-123456789
+          export QA_EVENT_TRANS_HOTEL=local-event-fixture-transport-to-hotel-123456789
+          export QA_EVENT_TRANS_WISATA=local-event-fixture-transport-to-wisata-123456789
+          export QA_EVENT_STAFF_PASSWORD=local-event-fixture-staff-password-123456789
+          SIGNING=local-saga-signing-fixture-only-0123456789
+          cd "$ROOT/hotel"
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const cfg=JSON.parse(fs.readFileSync('wrangler.jsonc','utf8'));
+          delete cfg.services; delete cfg.vars;
+          fs.writeFileSync('.wrangler-saga.jsonc',JSON.stringify(cfg));
+          JS
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/schema.sql
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/seed.sql
+          HASH=$(printf %s "$QA_TOKEN" | sha256sum | cut -d' ' -f1)
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-wisata','$HASH','local');"
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
+          PIDS+=($!)
+          cd "$ROOT/transport"
+          sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
+          npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/schema.sql
+          npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/phase2-addon-journal.sql
+          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT,hotel:$QA_EVENT_HOTEL_TRANSPORT" --var "BOOKING_EVENT_SCOPE:local_fixture" --var "CATALOG_EVENT_SYNC_ENABLED:true" --var "BOOKING_EVENT_HOTEL_TOKEN:$QA_EVENT_TRANS_HOTEL" --var "BOOKING_EVENT_WISATA_TOKEN:$QA_EVENT_TRANS_WISATA" --var "JOGJATRANS_STAFF_PASSWORD:$QA_EVENT_STAFF_PASSWORD" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
+          PIDS+=($!)
+          for port in 8781 8782; do
+            READY=0
+            for i in $(seq 1 120); do
+              if curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1; then READY=1; break; fi
+              sleep 1
+            done
+            if [ "$READY" -ne 1 ]; then cat "$STATE/"*.log; exit 1; fi
+          done
+          cd "$ROOT/wisata"
+          DB_PATH="$STATE/wisata.sqlite" python -m ops.verify_actual_locked_providers
+          # Same disposable Wisata database; separate Hotel-origin fixture dates.
+          # Explicit local persistent-host mode: workspace file survives process restart;
+          # no claim of persistence across CI jobs or deployments.
+          test -z "${TURSO_DATABASE_URL:-}" && test -z "${TURSO_AUTH_TOKEN:-}" && test -z "${VERCEL:-}"
+          DB_PATH="$STATE/wisata.sqlite" BOOKING_EVENT_FEED_KEYS="hotel:$QA_EVENT_HOTEL_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          PIDS+=($!)
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8783/api/v1/health >/dev/null 2>&1; then READY=1; break; fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then cat "$STATE/wisata.log"; exit 1; fi
+          cd "$ROOT/hotel"
+          HOTEL_QA_DB="$STATE/hotel-origin.sqlite" node "$ROOT/wisata/ops/verify_actual_hotel_origin.mjs"
+          # Independent providers for the actual Rust origin, exact fixture-only ports.
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel-trans" --file=db/schema.sql
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel-trans" --file=db/seed.sql
+          HASH=$(printf %s "$QA_TRANS" | sha256sum | cut -d' ' -f1)
+          npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel-trans" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-transport','$HASH','local');"
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8790 --persist-to "$STATE/hotel-trans" --var "BOOKING_EVENT_FEED_KEYS:transport:$QA_EVENT_TRANS_HOTEL" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel-trans.log" 2>&1 &
+          PIDS+=($!)
+          cd "$ROOT/wisata"
+          DB_PATH="$STATE/wisata-trans.sqlite" BOOKING_EVENT_FEED_KEYS="transport:$QA_EVENT_TRANS_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="transport:$QA_TRANS" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8791,debug=False,use_reloader=False)' > "$STATE/wisata-trans.log" 2>&1 &
+          PIDS+=($!)
+          for port in 8790 8791; do
+            READY=0
+            for i in $(seq 1 120); do
+              if curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1; then READY=1; break; fi
+              sleep 1
+            done
+            if [ "$READY" -ne 1 ]; then cat "$STATE/"*.log; exit 1; fi
+          done
+          node ops/verify_actual_transport_origin.mjs
+          node "$ROOT/transport/tests/actual-event-consumer-smoke.mjs"
+          node ops/verify_actual_transport_catalog.mjs

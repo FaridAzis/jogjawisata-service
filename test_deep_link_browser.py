@@ -422,7 +422,7 @@ def test_interop_trip_addons_displayed_on_payment_and_success(server, page):
 
     # Pilih metode pembayaran
     page.click('.pay-method[data-id="qris"]')
-    assert page.is_enabled('#btnPayNow')
+    page.wait_for_function("!document.querySelector('#btnPayNow').disabled")
     
     # Klik Saya Sudah Bayar
     page.click('#btnPayNow')
@@ -430,9 +430,211 @@ def test_interop_trip_addons_displayed_on_payment_and_success(server, page):
     
     # Pastikan di layar sukses pesanan berhasil memuat rencana perjalanan lengkap
     text = page.inner_text('body')
-    assert 'Pesanan Berhasil!' in text
+    assert 'Tiket wisata dibayar' in text
     assert 'Grand Hotel Jogja' in text
     assert 'Honda BeAT Gesit' in text
     success_trans_link = page.locator('.trip-addons-section a:has-text("Buka Rental di JogjaTrans")').get_attribute('href')
     assert success_trans_link == f'{TRANS_BASE}/reservasi?startDate={d}&endDate={nxt4}&vehicle=V20&withDriver=false'
+    assert not page.errors
+
+
+def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page):
+    """Browser-only provider response fixture; actual checkout safety is tested in test_addons.py."""
+    email=f'native{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Native','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(5),'qty':1}).encode(),headers=headers)
+    booking=json.load(urllib.request.urlopen(req))
+    code=booking['code']
+    state={'failed':False,'request':None,'offer_requests':set(),'status_reads':0}
+    def offer_route(route):
+        p='hotel' if 'provider=hotel' in route.request.url else 'transport'
+        state['offer_requests'].add(p)
+        offers=[{'offerId':p+'-'+str(i),'name':p+'-'+str(i),'totalPrice':100000*i,'remaining':2,'provider':p} for i in (1,2)]
+        route.fulfill(status=200,json={'available':True,'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers})
+    def addon_route(route):
+        state['status_reads']+=1
+        route.fulfill(status=200,json={'status':'REVIEW_REQUIRED' if state['failed'] else 'NONE','order':{'paymentState':'unpaid'} if state['failed'] else None,'addons':[]})
+    def checkout_route(route):
+        state['request']=route.request.post_data_json
+        state['failed']=True
+        route.fulfill(status=409,json={'code':'BASKET_REVIEW_REQUIRED','message':'Belum dibayar. Pilih ulang.'})
+    # The frontend uses /api, while direct setup uses /api/v1.
+    # Restrict both aliases to the disposable local booking.
+    import re
+    prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
+    page.route(re.compile(prefix+r'/addon-offers\?provider=(hotel|transport)$'),offer_route)
+    page.route(re.compile(prefix+r'/addons$'),addon_route)
+    page.route(re.compile(prefix+r'/checkout$'),checkout_route)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    page.evaluate("(code) => location.hash='#/bayar/'+code",code)
+    page.wait_for_selector('.basket-offer')
+    assert state['offer_requests']=={'hotel','transport'}
+    assert state['status_reads']>=1
+    page.locator('.basket-offer').nth(0).click()
+    page.locator('.basket-offer').nth(1).click()
+    assert page.locator('.basket-offer.selected').count()==2
+    page.fill('#basketPhone','081234567890')
+    page.check('#basketConsent')
+    page.click('.pay-method[data-id="qris"]')
+    page.click('#btnPayNow')
+    page.wait_for_selector('#payBasket:has-text("REVIEW_REQUIRED")')
+    assert state['request'] is not None
+    assert len(state['request']['addons'])==2
+    assert {a['offerId'] for a in state['request']['addons']}=={'hotel-1','hotel-2'}
+    assert state['status_reads']>=2
+    assert page.is_disabled('#btnPayNow')
+    assert page.locator('.eticket').count()==0
+    assert not page.errors
+
+
+@pytest.mark.parametrize('change',['sold_out','price_changed','price_changed_without_event','catalog_price_changed'])
+def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(server,page,change):
+    """A peer event advances the cursor, then live offer read removes last-unit stock.
+    The browser fixture models provider responses; it does not claim live delivery.
+    """
+    import re
+    email=f'event{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Event','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(6),'qty':1}).encode(),headers=headers)
+    code=json.load(urllib.request.urlopen(req))['code']
+    prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
+    state={'revision':0,'catalogRevision':0,'offers':0,'pay_writes':0,'changed':False}
+    def offer_route(route):
+        p='hotel' if 'provider=hotel' in route.request.url else 'transport'
+        state['offers']+=1
+        offers=[{'offerId':'room-'+str(state['revision']),'resourceId':'R-1','name':'Kamar terakhir','totalPrice':125000 if state['changed'] else 100000,'remaining':1,'provider':p,'period':{'startDate':_day(6),'endDate':_day(7)}}] if p=='hotel' and not (state['changed'] and change=='sold_out') else []
+        route.fulfill(status=200,json={'available':bool(offers),'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers,'revision':state['revision'] if p=='hotel' else 0,'catalogRevision':state['catalogRevision'] if p=='hotel' else 0})
+    def revision_route(route):
+        route.fulfill(status=200,json={'revisions':{'hotel':state['revision'],'transport':0},'catalogRevisions':{'hotel':state['catalogRevision'],'transport':0}})
+    def forbidden_pay(route):
+        state['pay_writes']+=1
+        route.fulfill(status=409,json={'code':'TEST_UNEXPECTED_PAY'})
+    page.route(re.compile(prefix+r'/addon-offers\?provider=(hotel|transport)$'),offer_route)
+    page.route(re.compile(prefix+r'/addon-revisions$'),revision_route)
+    page.route(re.compile(prefix+r'/(?:pay|checkout)$'),forbidden_pay)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    page.evaluate("(code)=>location.hash='#/bayar/'+code",code)
+    page.wait_for_selector('.basket-offer')
+    page.locator('.basket-offer').click()
+    page.click('.pay-method[data-id="qris"]')
+    assert page.is_enabled('#btnPayNow')
+    reads=state['offers']
+    # Invoke exactly the periodic refresh routine, without waiting on a timer.
+    state['changed']=True
+    if change=='catalog_price_changed':
+        state['catalogRevision']=1
+    elif change!='price_changed_without_event':
+        state['revision']=1
+    else:
+        # Model the periodic authoritative refresh when no event was received.
+        page.evaluate('_basket.checkedAt=Date.now()-61000')
+    page.evaluate('refreshBasket(false)')
+    page.wait_for_selector('#ackBasketReview')
+    assert state['offers']>reads
+    assert page.locator('.basket-offer.selected').count()==0
+    if change!='sold_out':
+        assert page.locator('.basket-offer').count()==1
+    assert page.is_disabled('#btnPayNow')
+    assert state['pay_writes']==0
+    page.click('#ackBasketReview')
+    assert page.is_enabled('#btnPayNow')
+    assert state['pay_writes']==0
+    assert not page.errors
+
+
+def test_partial_refund_receipt_preserves_confirmed_voucher(server,page):
+    """Browser fixture for paid partial basket; actual refund ledger tested in test_addons.py."""
+    import re
+    email=f'refund{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Refund','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(7),'qty':1}).encode(),headers=headers)
+    b=json.load(urllib.request.urlopen(req))
+    code=b['code']
+    req=urllib.request.Request(server+'/api/v1/bookings/'+code+'/pay',data=json.dumps({'method':'qris'}).encode(),headers=headers)
+    ticket=json.load(urllib.request.urlopen(req))
+    assert ticket['status']=='PAID'
+    prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
+    item='a'*32
+    state={'refunded':False,'writes':[]}
+    def basket_status():
+        refunded=300000 if state['refunded'] else 0
+        return {'status':'PARTIAL','order':{'orderId':code,'paymentState':'paid','recoveryAvailable':True,
+            'totalPrice':b['total']+1200000,'allocatedTotal':b['total']+900000,'pendingAllocation':300000-refunded,
+            'refundedTotal':refunded,'netPaidTotal':b['total']+1200000-refunded},
+            'addons':[{'itemId':'b'*32,'provider':'hotel','state':'CONFIRMED','paymentState':'paid','totalPrice':900000,'voucher':{'code':'HOTEL-QA-VOUCHER'},'refundEligible':False},
+            {'itemId':item,'provider':'transport','state':'CONFIRM_FAILED','paymentState':'unpaid','totalPrice':300000,'voucher':None,
+             'refundEligible':not state['refunded'],'refundState':'refunded' if refunded else 'none','refundAmount':refunded,'refundReference':'REF-QA-123'}]}
+    def status_route(route): route.fulfill(status=200,json=basket_status())
+    def refund_route(route):
+        state['writes'].append(route.request.post_data_json)
+        state['refunded']=True
+        route.fulfill(status=200,json=basket_status())
+    page.route(re.compile(prefix+r'/addons$'),status_route)
+    page.route(re.compile(prefix+r'/addons/refund$'),refund_route)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    page.evaluate("(code)=>location.hash='#/bayar/'+code",code)
+    page.wait_for_selector('#refundUnfulfilledBtn')
+    assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
+    page.click('#refundUnfulfilledBtn')
+    assert state['writes']==[]
+    page.check('#refundUnfulfilledConsent')
+    page.click('#refundUnfulfilledBtn')
+    page.wait_for_function("document.querySelector('#addonResult').innerText.includes('REF-QA-123')")
+    assert state['writes']==[{'itemIds':[item],'consent':True}]
+    assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
+    assert page.locator('#refundUnfulfilledBtn').count()==0
+    assert not page.errors
+
+
+def test_payment_navigation_isolates_stale_booking(server, page):
+    """A delayed booking read cannot overwrite a newer payment view."""
+    email=f'nav{time.time_ns()}@test.com'
+    account=_api(server,'/auth/register',{'name':'Uji Navigasi','email':email,'password':'Passw0rd!123'})
+    headers={'Content-Type':'application/json','Authorization':'Bearer '+account['token']}
+    def create(offset):
+        req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(offset),'qty':1}).encode(),headers=headers)
+        return json.load(urllib.request.urlopen(req))['code']
+    first, second = create(8), create(9)
+    page.goto(server+'/#/masuk')
+    page.fill('#lEmail',email);page.fill('#lPass','Passw0rd!123');page.click('#btnLogin')
+    page.wait_for_function("location.hash !== '#/masuk'")
+    # Deliberately pause the old response after its real API read, without sleeps.
+    page.evaluate("""first => {
+        const original=api;
+        window.testPaymentWrites=0;
+        api=async (path, opts={})=>{
+            if (/\\/(pay|checkout)$/.test(path) && opts.method==='POST') {
+                window.testPaymentWrites++; throw new Error('Unexpected payment');
+            }
+            const value=await original(path,opts);
+            if (path==='/bookings/'+first) {
+                await new Promise(resolve=>{window.releaseOldBooking=resolve;});
+            }
+            return value;
+        };
+        location.hash='#/bayar/'+first;
+    }""",first)
+    page.wait_for_function("typeof window.releaseOldBooking === 'function'")
+    page.evaluate("code=>location.hash='#/bayar/'+code",second)
+    page.wait_for_selector('#btnPayNow')
+    page.wait_for_function("!_basket.loading && _basket.loaded")
+    page.click('.pay-method[data-id="qris"]')
+    page.evaluate("window.releaseOldBooking()")
+    # Drain the delayed async continuation and verify both the view and payment guard.
+    page.evaluate("async ()=>{await Promise.resolve(); await Promise.resolve();}")
+    assert page.evaluate("_payState.booking.code")==second
+    assert second in page.inner_text('#payRoot')
+    assert first not in page.inner_text('#payRoot')
+    page.evaluate("code=>doPay(code)",first)
+    assert page.evaluate("window.testPaymentWrites")==0
+    assert page.evaluate("_payState.booking.code")==second
     assert not page.errors

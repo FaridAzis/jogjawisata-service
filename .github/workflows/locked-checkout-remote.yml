@@ -1,0 +1,31 @@
+name: Locked checkout - isolated remote storage
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: wisata-w2-isolated-staging
+  cancel-in-progress: false
+jobs:
+  remote-checkout:
+    # Only the owner's exact candidate branch; never run secret-bearing jobs from forks.
+    if: github.repository == 'FaridAzis/jogjawisata-service' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/locked-business-checkout') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/locked-business-checkout'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: interop-staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Verify remote storage with disposable booking fixtures
+        env:
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_STAGING_AUTH_TOKEN }}
+          STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
+          PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
+        run: python -m ops.verify_locked_checkout_remote

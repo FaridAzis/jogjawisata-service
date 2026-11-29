@@ -1,9 +1,9 @@
 """Add-ons at Wisata checkout (Contract 0.2 consumer): hotel and vehicle rental from the other providers.
 
-One basket, one simulated payment, all in this app:
+Legacy checkout helpers retained for historical data; basket_checkout.py owns new origin orders.
 
   main ticket booking (PENDING, itself a time-boxed hold)
-    1. hold every chosen add-on at its provider        (definite refusal -> continue without that add-on)
+    1. hold every chosen add-on at its provider (legacy helper only; current origin basket aborts on refusal)
     2. pay ONCE (simulated): the ticket booking becomes PAID
     3. confirm every held add-on, carrying the same simulated payment (provider records it as paid + voucher)
     any failure before the payment -> release every hold
@@ -19,6 +19,8 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import time
+import interop_monitor
 from datetime import date, timedelta
 
 PROVIDERS = {
@@ -95,16 +97,20 @@ def _call(provider, method, path, key=None, body=None, query=None):
         raise Rejected(503, 'ADDON_NOT_CONFIGURED')
     url = base + '/api/v1/interop' + path + ('?' + urllib.parse.urlencode(query) if query else '')
     headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + token}
+    trace=interop_monitor.trace_header()
+    if trace: headers['X-Trace-ID']=trace
     if key:
         headers['Idempotency-Key'] = key
     if body is not None:
         headers['Content-Type'] = 'application/json'
+    started=time.monotonic()
+    op=interop_monitor.operation(method,path)
     try:
         status, data = _http(method, url, headers, body, 5)
-    except Unknown:
-        raise
     except Exception:
+        interop_monitor.record('out',provider,op,None,started,body or query,outcome='unavailable')
         raise Unknown('unreachable')
+    interop_monitor.record('out',provider,op,status,started,body or query,data,outcome='unavailable' if not isinstance(data,dict) else None)
     if 200 <= status < 300:
         if not isinstance(data, dict):
             raise Unknown('invalid json')
@@ -125,21 +131,26 @@ def check_ready(provider):
           and d.get('holdTtlMinutes') == 15 and PROVIDERS[provider]['entity'] in (d.get('entityTypes') or []))
     if not ok:
         raise Rejected(503, 'NOT_READY')
-    return d.get('paymentMode') == 'simulated'
+    return d.get('paymentSupported') is True and d.get('paymentMode') == 'simulated'
 
 
 def recommend(visit_date, region_slug, provider, quantity=1):
     """Recommendations are scoped: same region as the ticket's destination, dates around the visit."""
     if provider not in PROVIDERS or not region_slug:
         return []
-    check_ready(provider)
+    if not check_ready(provider):
+        raise Rejected(503, 'PAYMENT_NOT_SUPPORTED')
     d = _call(provider, 'GET', '/offers', query={
         'startDate': visit_date, 'endDate': _day(visit_date, 1), 'regionId': 'diy:' + region_slug,
         'entityType': PROVIDERS[provider]['entity'], 'quantity': 1, 'limit': 20})
     out = []
-    for o in d.get('offers') or []:
-        if o.get('regionId') == 'diy:' + region_slug and o.get('available') and isinstance(o.get('totalPrice'), int):
-            out.append({k: o.get(k) for k in ('offerId', 'provider', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')})
+    if d.get('provider') != provider or not isinstance(d.get('offers'),list):
+        raise Unknown('invalid offers')
+    for o in d['offers']:
+        if isinstance(o,dict) and o.get('provider')==provider and isinstance(o.get('offerId'),str) and 0<len(o['offerId'])<=400 and (o.get('regionId') == 'diy:' + region_slug or (provider=='transport' and 'regionId' in o and o['regionId'] is None)) and o.get('available') is True and type(o.get('totalPrice')) is int and 0<=o['totalPrice']<=1000000000:
+            item={k: o.get(k) for k in ('offerId', 'provider', 'resourceId', 'name', 'description', 'imageUrl', 'regionId', 'totalPrice', 'period', 'remaining')}
+            item['locationVerified']=o.get('regionId')=='diy:'+region_slug
+            out.append(item)
     return out
 
 
