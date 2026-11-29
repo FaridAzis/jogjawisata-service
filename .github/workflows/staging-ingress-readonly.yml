@@ -1,0 +1,33 @@
+name: Staging ingress - three providers read-only
+on:
+  push:
+    branches: [stage/contract-02-https]
+    paths:
+      - '.github/workflows/staging-ingress-readonly.yml'
+      - 'ops/check_three_staging_ingress.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: three-provider-readonly-ingress
+  cancel-in-progress: false
+jobs:
+  ingress:
+    if: github.ref == 'refs/heads/stage/contract-02-https'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify public HTTPS ingress without partner credentials or writes
+        run: node ops/check_three_staging_ingress.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-ingress-evidence
+          path: staging-ingress-evidence.json
+          if-no-files-found: error
