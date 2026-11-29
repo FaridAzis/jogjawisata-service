@@ -12,9 +12,14 @@ const token=process.env.QA_OTHER,transport='http://127.0.0.1:8782',wisata='http:
 let db=new DatabaseSync(file);
 db.exec(readFileSync('db/schema.sql','utf8'));db.exec(readFileSync('db/seed.sql','utf8'));
 const D1={prepare(sql){return{bind(...args){const s=db.prepare(sql);return{first:async()=>s.get(...args)||null,all:async()=>({results:s.all(...args)}),run:async()=>{const r=s.run(...args);return{meta:{changes:Number(r.changes),last_row_id:Number(r.lastInsertRowid)}};}};}};},async batch(stmts){db.exec('BEGIN');try{const out=[];for(const s of stmts)out.push(await s.run());db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}}};
-const trace=[];
+const trace=[];let expireWisataBeforeConfirm=false;
 const binding=(peer,expected,local)=>({async fetch(req){
  const u=new URL(req.url);assert.equal(u.origin,expected);assert.ok(u.pathname.startsWith('/api/v1/interop/'));
+ if(expireWisataBeforeConfirm&&peer==='wisata'&&req.method==='POST'&&u.pathname.endsWith('/confirm')){
+  expireWisataBeforeConfirm=false;
+  const release=await fetch(local+u.pathname.replace(/confirm$/,'release'),{method:'POST',headers:{Authorization:'Bearer '+token,'Idempotency-Key':'qa-release-'+crypto.randomUUID()},redirect:'error'});
+  assert.equal(release.status,200);
+ }
  const r=await fetch(local+u.pathname+u.search,{method:req.method,headers:req.headers,body:req.method==='POST'&&req.body?await req.text():undefined,redirect:'error',signal:AbortSignal.timeout(10000)});
  trace.push({peer,method:req.method,path:u.pathname,status:r.status});return r;
 }});
@@ -89,6 +94,31 @@ try{
  assert.deepEqual(trace.slice(mark).filter(t=>t.method==='POST').map(t=>[t.peer,t.path.split('/').at(-1)]),[['transport','holds'],['wisata','holds'],['transport','release']]);
  await stock(y,0);
  console.log('PASS actual second provider rejects, reverse release restores vehicle stock and room remains unpaid');
+ // Actual paid partial basket, induced by releasing the real local Wisata hold
+ // immediately before its confirm request. No external payment or live data.
+ const z=await prepare(65);expireWisataBeforeConfirm=true;
+ const partial=await call(z.base+'/origin-checkout',{method:'POST',body:z.payload});
+ assert.equal(partial.status,200,JSON.stringify(partial.data));
+ assert.equal(partial.data.status,'PARTIAL');assert.equal(partial.data.order.paymentState,'paid');
+ const failedLine=partial.data.addons.find(i=>i.provider==='wisata'),confirmedLine=partial.data.addons.find(i=>i.provider==='transport');
+ assert.equal(failedLine.refundEligible,true);assert.equal(confirmedLine.state,'CONFIRMED');
+ const refundBody={consent:true,itemIds:[failedLine.itemId]};
+ assert.equal((await call(z.base+'/origin-refund',{method:'POST',body:refundBody,auth:false})).status,403);
+ assert.equal((await call(z.base+'/origin-refund',{method:'POST',body:{consent:true,itemIds:[confirmedLine.itemId]}})).status,409);
+ const markRefund=trace.length;
+ const refunded=await call(z.base+'/origin-refund',{method:'POST',body:refundBody});
+ assert.equal(refunded.status,200,JSON.stringify(refunded.data));
+ assert.equal(refunded.data.order.refundedTotal,failedLine.totalPrice);
+ assert.equal(refunded.data.order.netPaid,refunded.data.order.allocatedTotal);
+ assert.equal(refunded.data.order.pendingAllocation,0);
+ assert.equal(refunded.data.addons.find(i=>i.itemId===failedLine.itemId).paymentState,'refunded');
+ assert.deepEqual(refunded.data.addons.find(i=>i.itemId===confirmedLine.itemId).voucher,confirmedLine.voucher);
+ assert.ok(trace.slice(markRefund).every(t=>t.method==='GET'));
+ const replayMark=trace.length;
+ assert.deepEqual((await call(z.base+'/origin-refund',{method:'POST',body:refundBody})).data,refunded.data);
+ assert.equal(trace.length,replayMark);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM hotel_origin_refunds WHERE booking_id=?').get(z.id).n,1);
+ console.log('PASS Hotel actual partial checkout: verified terminal provider state, exact local simulated refund, protected confirmed voucher, replay and GET-only evidence');
  // Exercise the real Hotel consumer against the real provider HTTP feeds.
  // Only its transport is adapted to exact loopback fixture addresses.
  const eventEnv={DB:D1,BOOKING_EVENT_SCOPE:'staging',
