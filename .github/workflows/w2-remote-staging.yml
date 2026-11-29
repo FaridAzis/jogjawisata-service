@@ -1,6 +1,12 @@
 name: W2 remote Turso staging acceptance
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/w2-remote-staging.yml'
+      - 'db_turso.py'
+      - 'test_http_turso.py'
 permissions:
   contents: read
 concurrency:
