@@ -1,0 +1,292 @@
+"""Origin-owned simulated basket. Contract 0.2 provider APIs remain unchanged.
+
+A durable exclusive claim prevents concurrent checkout/compensation. An interrupted
+claim fails closed; read-only reconciliation never issues a new confirm or hold.
+Legacy addon_orders remain readable and are not migrated or recharged.
+"""
+import hashlib
+import json
+import secrets
+from datetime import datetime, timezone
+import addons
+
+MAX_ITEMS = 6
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS basket_orders (
+       booking_code TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+       state TEXT NOT NULL, payment_state TEXT NOT NULL DEFAULT 'unpaid',
+       payment_reference TEXT NOT NULL UNIQUE, payment_method TEXT NOT NULL,
+       ticket_total INTEGER NOT NULL, total INTEGER NOT NULL,
+       owner TEXT, updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS basket_items (
+       booking_code TEXT NOT NULL, item_id TEXT NOT NULL, provider TEXT NOT NULL,
+       offer_id TEXT NOT NULL, expected_total INTEGER NOT NULL,
+       state TEXT NOT NULL, hold_id TEXT, held_total INTEGER,
+       voucher TEXT, payment_state TEXT, error_code TEXT,
+       PRIMARY KEY(booking_code,item_id)
+    )""",
+)
+
+def install(conn):
+    conn.execute(addons.DDL)
+    for sql in SCHEMA:
+        conn.execute(sql)
+
+def _hash(*parts):
+    return hashlib.sha256(json.dumps(parts,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+
+def order(conn, code):
+    return conn.execute('SELECT * FROM basket_orders WHERE booking_code=?',(code,)).fetchone()
+
+def items(conn,code):
+    return conn.execute('SELECT * FROM basket_items WHERE booking_code=? ORDER BY item_id',(code,)).fetchall()
+
+def linked(conn,code):
+    return bool(order(conn,code) or conn.execute('SELECT 1 FROM addon_orders WHERE booking_code=? LIMIT 1',(code,)).fetchone())
+
+def safe_to_cancel(conn,code):
+    row=order(conn,code)
+    if row:
+        return row['state']=='REVIEW_REQUIRED' and row['payment_state']=='unpaid' and not row['owner']
+    return not linked(conn,code)
+
+def _id(provider,offer):
+    return _hash(provider,offer)[:32]
+
+def _key(action,code,item):
+    return 'WB-'+_hash(action,code,item)[:40]
+
+def _ref(code,item):
+    return 'WB-'+_hash(code,item)[:48]
+
+def _public_item(row):
+    paid=row['payment_state']=='paid'
+    return {'itemId':row['item_id'],'provider':row['provider'],'state':row['state'],
+            'holdId':row['hold_id'],'totalPrice':row['expected_total'],
+            'voucher':json.loads(row['voucher']) if paid and row['state']=='CONFIRMED' and row['voucher'] else None,
+            'paymentState':'paid' if paid else 'unpaid' if row['state'] in ('HELD','RELEASED','HOLD_FAILED','HOLD_PENDING') else row['payment_state'],
+            'settlementState':'allocated' if paid and row['state']=='CONFIRMED' else 'pending',
+            **({'errorCode':row['error_code']} if row['error_code'] else {})}
+
+def result(conn,code):
+    row=order(conn,code)
+    if not row:
+        old=addons.list_orders(conn,code)
+        # A legacy CONFIRMED flag alone is not proof of payment or a complete basket.
+        return {'status':'LEGACY_REVIEW' if old else 'NONE','order':None,'addons':[addons.public(x) for x in old]}
+    lines=[_public_item(x) for x in items(conn,code)]
+    allocated=(row['ticket_total'] if row['payment_state']=='paid' else 0)+sum(x['totalPrice'] for x in lines if x['settlementState']=='allocated')
+    return {'status':row['state'],'order':{'orderId':code,'currency':'IDR','simulation':True,
+        'paymentState':row['payment_state'],'paymentReference':row['payment_reference'] if row['payment_state']=='paid' else None,
+        'ticketTotal':row['ticket_total'],'totalPrice':row['total'],
+        'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated if row['payment_state']=='paid' else 0,
+        'settlementState':'allocated' if row['state']=='CONFIRMED' else 'pending',
+        'processing':bool(row['owner'])},'addons':lines}
+
+def _item_update(conn,code,item,**fields):
+    conn.execute('UPDATE basket_items SET '+','.join(k+'=?' for k in fields)+' WHERE booking_code=? AND item_id=?',
+                 (*fields.values(),code,item))
+    conn.commit()
+
+def _finish(conn,code,owner,state,now):
+    conn.execute('UPDATE basket_orders SET state=?,owner=NULL,updated_at=? WHERE booking_code=? AND owner=?',(state,now,code,owner))
+    conn.commit()
+
+def _prepare(conn,code,requests,method,customer,now):
+    canonical=sorted(requests,key=lambda x:(x['provider'],x['offerId']))
+    fingerprint=_hash(method,canonical,customer)
+    owner=secrets.token_hex(16)
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        existing=order(conn,code)
+        if existing:
+            conn.rollback()
+            if existing['fingerprint']!=fingerprint:
+                return None,'BASKET_CONFLICT'
+            return None,None
+        if conn.execute('SELECT 1 FROM addon_orders WHERE booking_code=? LIMIT 1',(code,)).fetchone():
+            conn.rollback()
+            return None,'LEGACY_REVIEW'
+        ticket=conn.execute('SELECT status,total,expires_at FROM bookings WHERE code=?',(code,)).fetchone()
+        if not ticket or ticket['status']!='PENDING' or not ticket['expires_at'] or ticket['expires_at']<=now:
+            conn.rollback()
+            return None,'TICKET_NOT_PENDING'
+        total=ticket['total']+sum(x['expectedTotalPrice'] for x in canonical)
+        conn.execute("""INSERT INTO basket_orders(booking_code,fingerprint,state,payment_reference,payment_method,ticket_total,total,owner,updated_at)
+                        VALUES(?,?,'PREPARING',?,?,?,?,?,?)""",(code,fingerprint,'PAY_'+_hash(code)[:32],method,ticket['total'],total,owner,now))
+        for rq in canonical:
+            conn.execute("""INSERT INTO basket_items(booking_code,item_id,provider,offer_id,expected_total,state)
+                            VALUES(?,?,?,?,?,'HOLD_PENDING')""",(code,_id(rq['provider'],rq['offerId']),rq['provider'],rq['offerId'],rq['expectedTotalPrice']))
+        conn.commit()
+        return owner,None
+    except Exception:
+        conn.rollback()
+        raise
+
+def _release(conn,code,row):
+    if row['state']!='HELD':
+        return
+    item=row['item_id']
+    _item_update(conn,code,item,state='RELEASE_PENDING')
+    try:
+        d=addons._call(row['provider'],'POST','/holds/'+row['hold_id']+'/release',key=_key('release',code,item))
+        if d.get('holdId')!=row['hold_id'] or d.get('reservationState') not in ('cancelled','expired'):
+            raise addons.Unknown('release not verified')
+        _item_update(conn,code,item,state='RELEASED')
+    except addons.Rejected as e:
+        _item_update(conn,code,item,state='RELEASED' if e.code in ('HOLD_RELEASED','HOLD_EXPIRED') else 'RELEASE_UNKNOWN',error_code=e.code)
+    except addons.Unknown:
+        _item_update(conn,code,item,state='RELEASE_UNKNOWN',error_code='OUTCOME_UNKNOWN')
+
+def _abort(conn,code,owner,now,held_order):
+    # Reverse compensation only while local payment is known not to have occurred.
+    for row in reversed(held_order):
+        _release(conn,code,row)
+    rows=items(conn,code)
+    uncertain=any(x['state'] in ('HOLD_UNKNOWN','RELEASE_PENDING','RELEASE_UNKNOWN','HELD') for x in rows)
+    _finish(conn,code,owner,'UNKNOWN_BEFORE_PAYMENT' if uncertain else 'REVIEW_REQUIRED',now)
+
+def _paid_proof(d,row,reference):
+    voucher=d.get('voucher')
+    payment=d.get('payment')
+    return (d.get('holdId')==row['hold_id'] and d.get('reservationState')=='reserved'
+            and d.get('paymentState')=='paid' and isinstance(payment,dict)
+            and payment.get('reference')==reference and payment.get('method')=='simulated'
+            and d.get('totalPrice')==row['expected_total']
+            and isinstance(voucher,dict) and isinstance(voucher.get('code'),str) and bool(addons.ID_RE.fullmatch(voucher['code'])))
+
+def _record_confirm(conn,code,row,d):
+    # Persist only necessary voucher fields; never trust arbitrary nested provider data.
+    v=d['voucher']
+    voucher={k:v[k] for k in ('code','bookingId','roomId','hotelId','vehicleId','startDate','endDate','visitDate','destinationName','quantity') if k in v and isinstance(v[k],(str,int)) and not isinstance(v[k],bool)}
+    _item_update(conn,code,row['item_id'],state='CONFIRMED',payment_state='paid',voucher=json.dumps(voucher),error_code=None)
+
+def _pay(conn,code,owner,now):
+    """Atomically record local ticket and entire simulated order payment."""
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        r=order(conn,code)
+        if not r or r['owner']!=owner or r['payment_state']!='unpaid':
+            raise RuntimeError('basket claim lost')
+        if any(x['state']!='HELD' for x in items(conn,code)):
+            raise RuntimeError('basket not fully held')
+        current=now()
+        cur=conn.execute("""UPDATE bookings SET status='PAID',paid_at=?,payment_method=?,payment_reference=?,updated_at=?
+            WHERE code=? AND status='PENDING' AND expires_at>? AND total=?""",
+            (current,r['payment_method'],r['payment_reference'],current,code,current,r['ticket_total']))
+        if cur.rowcount!=1:
+            conn.rollback()
+            return False
+        cur=conn.execute("""UPDATE basket_orders SET state='PAID_CONFIRMING',payment_state='paid',updated_at=?
+            WHERE booking_code=? AND owner=? AND payment_state='unpaid'""",(current,code,owner))
+        if cur.rowcount!=1:
+            raise RuntimeError('basket claim lost')
+        conn.commit()
+        return True
+    except Exception:
+        # Never compensate a payment with ambiguous commit outcome.
+        conn.rollback()
+        raise
+
+def checkout(conn,code,requests,method,customer,now):
+    owner,error=_prepare(conn,code,requests,method,customer,now())
+    if not owner:
+        return result(conn,code),error
+    held_order=[]
+    # Preflight all capabilities before any hold; do not reserve unpaid add-ons.
+    try:
+        for provider in sorted(set(x['provider'] for x in requests)):
+            if not addons.check_ready(provider):
+                raise addons.Rejected(503,'PAYMENT_NOT_SUPPORTED')
+    except (addons.Rejected,addons.Unknown) as e:
+        for row in items(conn,code):
+            _item_update(conn,code,row['item_id'],state='HOLD_FAILED',error_code=getattr(e,'code','PROVIDER_UNAVAILABLE'))
+        _finish(conn,code,owner,'REVIEW_REQUIRED',now())
+        return result(conn,code),None
+    for row in items(conn,code):
+        item=row['item_id'];p=row['provider']
+        try:
+            d=addons._call(p,'POST','/holds',key=_key('hold',code,item),body={
+              'offerId':row['offer_id'],'quantity':1,'externalRef':_ref(code,item),'consent':True,
+              'customer':{k:v for k,v in customer.items() if v}})
+            if not addons._hold_ok(p,d,_ref(code,item),row['offer_id']) or d.get('provider')!=p:
+                raise addons.Unknown('invalid hold')
+            _item_update(conn,code,item,state='HELD',hold_id=d['holdId'],held_total=d['totalPrice'])
+            fresh=conn.execute('SELECT * FROM basket_items WHERE booking_code=? AND item_id=?',(code,item)).fetchone()
+            held_order.append(fresh)
+            if d['totalPrice']!=row['expected_total'] or d.get('paymentState')!='unpaid':
+                _item_update(conn,code,item,error_code='OFFER_CHANGED')
+                _abort(conn,code,owner,now(),held_order)
+                return result(conn,code),None
+            # Provider TTL is authoritative; require enough time left to start payment.
+            try:
+                expires=datetime.fromisoformat(d['expiresAt'].replace('Z','+00:00'))
+                valid=expires.tzinfo is not None and (expires-datetime.now(timezone.utc)).total_seconds()>30
+            except (KeyError,ValueError,TypeError,AttributeError):
+                valid=False
+            if not valid:
+                _item_update(conn,code,item,error_code='HOLD_EXPIRED')
+                _abort(conn,code,owner,now(),held_order)
+                return result(conn,code),None
+        except addons.Rejected as e:
+            _item_update(conn,code,item,state='HOLD_FAILED',error_code=e.code)
+            _abort(conn,code,owner,now(),held_order)
+            return result(conn,code),None
+        except addons.Unknown:
+            _item_update(conn,code,item,state='HOLD_UNKNOWN',error_code='OUTCOME_UNKNOWN')
+            _abort(conn,code,owner,now(),held_order)
+            return result(conn,code),None
+    # No compensation on unexpected DB/commit failure; durable claim remains for review.
+    if not _pay(conn,code,owner,now):
+        _abort(conn,code,owner,now(),held_order)
+        return result(conn,code),None
+    reference=order(conn,code)['payment_reference']
+    for row in held_order:
+        p=row['provider'];item=row['item_id'];hid=row['hold_id']
+        _item_update(conn,code,item,state='CONFIRM_PENDING')
+        try:
+            d=addons._call(p,'POST','/holds/'+hid+'/confirm',key=_key('confirm',code,item),body={
+                'payment':{'method':'simulated','reference':reference,'amount':row['expected_total']}})
+            if not _paid_proof(d,row,reference):
+                raise addons.Unknown('unverified paid confirmation')
+            _record_confirm(conn,code,row,d)
+        except addons.Rejected as e:
+            _item_update(conn,code,item,state='CONFIRM_FAILED',error_code=e.code)
+            _finish(conn,code,owner,'PARTIAL',now())
+            return result(conn,code),None
+        except addons.Unknown:
+            try:
+                d=addons._call(p,'GET','/holds/'+hid)
+                if _paid_proof(d,row,reference):
+                    _record_confirm(conn,code,row,d)
+                    continue
+            except (addons.Unknown,addons.Rejected):
+                pass
+            _item_update(conn,code,item,state='CONFIRM_UNKNOWN',error_code='OUTCOME_UNKNOWN')
+            _finish(conn,code,owner,'UNKNOWN',now())
+            return result(conn,code),None
+    _finish(conn,code,owner,'CONFIRMED',now())
+    return result(conn,code),None
+
+def reconcile(conn,code,now):
+    """GET-only provider reconciliation. No blind repeat, no compensation after pay."""
+    row=order(conn,code)
+    if not row or row['payment_state']!='paid' or row['owner'] or row['state']=='CONFIRMED':
+        return result(conn,code)
+    for item in items(conn,code):
+        if item['state']=='CONFIRMED' or not item['hold_id']:
+            continue
+        try:
+            d=addons._call(item['provider'],'GET','/holds/'+item['hold_id'])
+            if _paid_proof(d,item,row['payment_reference']):
+                _record_confirm(conn,code,item,d)
+            elif d.get('holdId')==item['hold_id'] and d.get('reservationState') in ('cancelled','expired'):
+                _item_update(conn,code,item['item_id'],state='CONFIRM_FAILED',error_code='HOLD_NOT_ACTIVE')
+        except (addons.Unknown,addons.Rejected):
+            pass
+    lines=items(conn,code)
+    state='CONFIRMED' if all(x['state']=='CONFIRMED' for x in lines) else 'PARTIAL' if any(x['state']=='CONFIRM_FAILED' for x in lines) else 'UNKNOWN'
+    conn.execute("UPDATE basket_orders SET state=?,updated_at=? WHERE booking_code=? AND owner IS NULL AND state<>'CONFIRMED'",(state,now(),code))
+    conn.commit()
+    return result(conn,code)
