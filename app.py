@@ -1556,7 +1556,8 @@ def verify_vercel_target():
         raise RuntimeError('Separate staging partner credentials required')
     if (os.getenv('ADDON_ENABLED', '').strip().lower() == 'true' or
             os.getenv('CATALOG_EVENT_SYNC_ENABLED', '').strip().lower() == 'true' or
-            os.getenv('WEBHOOK_URLS', '').strip()):
+            os.getenv('WEBHOOK_URLS', '').strip() or
+            any(os.getenv(key, '').strip() for key in ('BOOKING_EVENT_HOTEL_TOKEN', 'BOOKING_EVENT_TRANSPORT_TOKEN'))):
         raise RuntimeError('Outbound booking and webhooks disabled in provider acceptance staging')
 
 verify_vercel_target()

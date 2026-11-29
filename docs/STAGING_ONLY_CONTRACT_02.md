@@ -9,3 +9,5 @@ Activation: review exact candidate SHA and staging project identity; ensure all 
 ## Ingress verification and isolation
 
 GitHub Actions run [46293901504](https://github.com/FaridAzis/jogjawisata-service/actions/runs/46293901504) verified 10/10 read-only public ingress checks across the three isolated HTTPS origins (health, missing and invalid credentials; Wisata readiness). This is not the canonical transaction checker and does not verify valid credentials for Stay/Trans. The provider-only Wisata release disables legacy outbound Hotel/Transport catalogue configuration even when environment URLs are present, and rejects enabled add-on/event-sync flags at startup. Consumer acceptance must use a separate explicitly configured staging release with the exact staging peers, never production fallbacks. No production configuration changes.
+
+The provider-only release also refuses outbound booking-feed credentials (`BOOKING_EVENT_HOTEL_TOKEN`, `BOOKING_EVENT_TRANSPORT_TOKEN`); both booking and catalog sync return disabled before any network or database operation. Inbound provider feed endpoints are not disabled by this rule.

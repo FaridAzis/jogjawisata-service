@@ -116,3 +116,31 @@ class TestProductionSafety(unittest.TestCase):
                 with self.subTest(flag=flag), patch.dict('os.environ',{flag:' true '}):
                     with self.assertRaisesRegex(RuntimeError,'Outbound booking'):
                         app.verify_vercel_target()
+
+
+    def test_staging_provider_acceptance_disables_booking_and_catalog_feed_reads(self):
+        import booking_events
+        from unittest.mock import Mock
+        connection = Mock()
+        with patch.dict('os.environ', {'VERCEL':'1','WISATA_STAGING_ONLY':'true',
+                                       'BOOKING_EVENT_SCOPE':'production',
+                                       'BOOKING_EVENT_HOTEL_TOKEN':'t'*32}, clear=True), \
+             patch.object(booking_events,'_read_page') as read, \
+             patch.object(booking_events,'_read_catalog_page') as catalog:
+            self.assertEqual(booking_events.sync_peer(connection,'hotel'), {'status':'disabled'})
+            self.assertEqual(booking_events._sync_stream(connection,'hotel',True), {'status':'disabled'})
+            read.assert_not_called()
+            catalog.assert_not_called()
+            connection.execute.assert_not_called()
+
+    def test_staging_guard_rejects_outbound_booking_feed_credentials(self):
+        env = {'VERCEL_ENV':'production','WISATA_STAGING_ONLY':'true',
+               'SECRET_KEY':'s'*32,'INTEROP_OFFER_SIGNING_KEY':'k'*32,
+               'PARTNER_KEYS':'itinerary:'+('i'*32)+',hotel:'+('h'*32)+',transport:'+('t'*32)}
+        with patch.object(app,'IS_VERCEL',True), patch.dict('os.environ',env,clear=True), \
+             patch.object(app.db_turso,'TURSO_DATABASE_URL',app.STAGING_DATABASE), \
+             patch.object(app.db_turso,'TURSO_AUTH_TOKEN','synthetic-test-only'):
+            for key in ('BOOKING_EVENT_HOTEL_TOKEN','BOOKING_EVENT_TRANSPORT_TOKEN'):
+                with self.subTest(key=key), patch.dict('os.environ',{key:'t'*32}):
+                    with self.assertRaisesRegex(RuntimeError,'Outbound booking'):
+                        app.verify_vercel_target()
