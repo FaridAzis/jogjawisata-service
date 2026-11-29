@@ -490,7 +490,8 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     assert not page.errors
 
 
-def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(server,page):
+@pytest.mark.parametrize('change',['sold_out','price_changed','price_changed_without_event'])
+def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(server,page,change):
     """A peer event advances the cursor, then live offer read removes last-unit stock.
     The browser fixture models provider responses; it does not claim live delivery.
     """
@@ -501,11 +502,11 @@ def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(se
     req=urllib.request.Request(server+'/api/v1/bookings',data=json.dumps({'destination_id':1,'visit_date':_day(6),'qty':1}).encode(),headers=headers)
     code=json.load(urllib.request.urlopen(req))['code']
     prefix=re.escape(server)+r'/api(?:/v1)?/bookings/'+re.escape(code)
-    state={'revision':0,'offers':0,'pay_writes':0}
+    state={'revision':0,'offers':0,'pay_writes':0,'changed':False}
     def offer_route(route):
         p='hotel' if 'provider=hotel' in route.request.url else 'transport'
         state['offers']+=1
-        offers=[{'offerId':'room-'+str(state['revision']),'resourceId':'R-1','name':'Kamar terakhir','totalPrice':100000,'remaining':1,'provider':p,'period':{'startDate':_day(6),'endDate':_day(7)}}] if p=='hotel' and state['revision']==0 else []
+        offers=[{'offerId':'room-'+str(state['revision']),'resourceId':'R-1','name':'Kamar terakhir','totalPrice':125000 if state['changed'] else 100000,'remaining':1,'provider':p,'period':{'startDate':_day(6),'endDate':_day(7)}}] if p=='hotel' and not (state['changed'] and change=='sold_out') else []
         route.fulfill(status=200,json={'available':bool(offers),'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers,'revision':state['revision'] if p=='hotel' else 0})
     def revision_route(route):
         route.fulfill(status=200,json={'revisions':{'hotel':state['revision'],'transport':0}})
@@ -525,11 +526,18 @@ def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(se
     assert page.is_enabled('#btnPayNow')
     reads=state['offers']
     # Invoke exactly the periodic refresh routine, without waiting on a timer.
-    state['revision']=1
+    state['changed']=True
+    if change!='price_changed_without_event':
+        state['revision']=1
+    else:
+        # Model the periodic authoritative refresh when no event was received.
+        page.evaluate('_basket.checkedAt=Date.now()-61000')
     page.evaluate('refreshBasket(false)')
     page.wait_for_selector('#ackBasketReview')
     assert state['offers']>reads
     assert page.locator('.basket-offer.selected').count()==0
+    if change!='sold_out':
+        assert page.locator('.basket-offer').count()==1
     assert page.is_disabled('#btnPayNow')
     assert state['pay_writes']==0
     page.click('#ackBasketReview')
