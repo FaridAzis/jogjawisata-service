@@ -168,7 +168,7 @@ def attach(api_bp, deps):
         }
         if state == 'reserved' and r['payment_reference']:
             out['payment'] = {'method': 'simulated', 'reference': r['payment_reference'],
-                              'paidAt': iso_utc(r['paid_at']) if r['paid_at'] else None}
+                              'amount': r['total'], 'paidAt': iso_utc(r['paid_at']) if r['paid_at'] else None}
         if state == 'reserved':
             out['fulfillmentState'] = 'ticket_issued'
             out['voucher'] = {
