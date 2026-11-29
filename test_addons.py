@@ -492,6 +492,44 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(C.post(path,json={'itemIds':[line['itemId']],'consent':False},headers=self.auth).status_code,400)
         self.assertEqual(C.post(path,json={'itemIds':['x']*2,'consent':True},headers=self.auth).status_code,400)
 
+    def test_22a_refund_claim_rejects_concurrent_order_state_change(self):
+        self.fake.confirm_fail['hotel']=(409,'HOLD_EXPIRED')
+        code=self.booking()
+        first=self.checkout(code,providers=('hotel',)).json
+        line=first['addons'][0]
+        self.fake.holds[line['holdId']]['reservationState']='expired'
+        C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth)
+        real_claim=basket_checkout._recover_claim
+
+        def concurrent_reconcile(conn, booking_code, **kwargs):
+            # Simulate a committed reconciliation between the refund precheck
+            # and its claim: fresh proof is temporarily unavailable.
+            self.assertEqual(kwargs.get('refund_expected_state'),'PARTIAL')
+            conn.execute("UPDATE basket_orders SET state='UNKNOWN' WHERE booking_code=?",(booking_code,))
+            conn.execute("UPDATE basket_items SET state='CONFIRM_UNKNOWN' WHERE booking_code=?",(booking_code,))
+            conn.commit()
+            return real_claim(conn,booking_code,**kwargs)
+
+        count=len(self.fake.calls)
+        with mock.patch.object(basket_checkout,'_recover_claim',side_effect=concurrent_reconcile):
+            out=C.post(f'/api/v1/bookings/{code}/addons/refund',
+                json={'itemIds':[line['itemId']],'consent':True},headers=self.auth)
+        self.assertEqual(out.status_code,409,out.get_data(as_text=True))
+        self.assertEqual(out.json['status'],'UNKNOWN')
+        self.assertFalse(out.json['order']['processing'])
+        self.assertEqual(out.json['order']['refundedTotal'],0)
+        self.assertEqual(len(self.fake.calls),count)
+        # A later authoritative reconciliation permits exactly one refund.
+        C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth)
+        payload={'itemIds':[line['itemId']],'consent':True}
+        path=f'/api/v1/bookings/{code}/addons/refund'
+        accepted=C.post(path,json=payload,headers=self.auth)
+        self.assertEqual(accepted.status_code,200,accepted.get_data(as_text=True))
+        self.assertEqual(accepted.json['order']['refundedTotal'],self.fake.price['hotel'])
+        count=len(self.fake.calls)
+        self.assertEqual(C.post(path,json=payload,headers=self.auth).json,accepted.json)
+        self.assertEqual(len(self.fake.calls),count)
+
     def test_23_transport_regionless_offer_is_labeled_not_geographically_verified(self):
         original=self.fake.http
         def regionless(method,url,headers,body,timeout):
