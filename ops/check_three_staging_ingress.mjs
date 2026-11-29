@@ -26,7 +26,12 @@ async function probe(provider,check) {
     // Require an application-generated JSON authentication error, not an edge login.
     if(check.expected===401) {
       result.applicationCode=typeof body?.code==='string' && /^[A-Z_]{1,80}$/.test(body.code)?body.code:null;
-      result.pass &&= result.applicationCode==='UNAUTHORIZED';
+      // Contract 0.2 checker requires HTTP 401 for missing/wrong token;
+      // canonical error.schema.json permits stable uppercase codes and requires message.
+      // Preserve the observed legacy JogjaStay INVALID_TOKEN code for invalid credentials only.
+      const allowedCode=result.applicationCode==='UNAUTHORIZED' ||
+        (provider.name==='JogjaStay' && check.invalid===true && result.applicationCode==='INVALID_TOKEN');
+      result.pass &&= allowedCode && typeof body?.message==='string' && body.message.length>0;
     }
     if(check.name==='readiness') {
       result.durableStorage=body?.durableStorage===true;
