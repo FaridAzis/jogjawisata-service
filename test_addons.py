@@ -1,6 +1,7 @@
 """Wisata add-on checkout: one basket, one simulated payment. Run: python -m unittest test_addons -v"""
 import os, sqlite3, tempfile, unittest, uuid
 from datetime import date, datetime, timedelta, timezone
+from unittest import mock
 
 os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'wisata_addons_import.db'))
 os.environ.setdefault('SECRET_KEY', 'test-secret')

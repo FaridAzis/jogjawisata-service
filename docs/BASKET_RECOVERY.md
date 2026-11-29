@@ -1,0 +1,7 @@
+# Interrupted origin checkout recovery
+
+The current candidate records NOT_STARTED before any hold and HOLD_IN_FLIGHT before dispatch. Every item update and final order transition is fenced by the durable owner token. The local payment remains atomic with the basket paid record. A recovery request may claim a basket only when no owner exists or the owner's last persisted transition is at least five minutes old. This is a conservative quiet window, not proof that a remote call has stopped.
+
+Recovery is GET-only. It checks hold ID, provider and deterministic externalRef; paid voucher proof also requires the payment reference and amount. It never resends a hold or confirmation and never releases a hold after payment. Previously armed network calls can still finish; a stale worker cannot persist further transitions or begin another payment. A known unpaid hold can become released only on authoritative cancelled/expired + unpaid proof. A hold with no ID is unresolved, even after its nominal TTL; Contract 0.2 has no read-by-externalRef endpoint. Do not infer failure or issue replacement payment on that basis.
+
+Test scenarios: interrupted paid confirmation before local proof; live claim cannot be taken; stale owner fenced; hold response lost before ID; unpaid known hold verified expired. Local Flask/SQLite fixtures only. Remote persistence and timeout/fault acceptance remain required. The existing cross-provider refund block remains: no simulated refund is claimed merely because reconciliation is incomplete.

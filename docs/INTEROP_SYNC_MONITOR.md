@@ -14,4 +14,4 @@ Local API tests: transaction rollback, duplicate/cursor, scheduler credentials, 
 ## Remaining
 - Configure actual scoped peer credentials and external scheduler on isolated staging; verify real six-direction delivery and itinerary consumer support. Job accepts POST and does not assume Vercel cron support.
 - Hotel/Transport feed currently only booking events. Product creation, catalog price/detail updates, full refund, exact transactional stock-before/after and trace propagation by all peers need further provider implementation. Periodic live reads cover changes not yet signaled.
-- Feed retention, bounded historical backfill, automatic interrupted-basket recovery, remote Turso migration tests and HTTPS acceptance remain open. No production writes are used for testing.
+- Feed retention, bounded historical backfill, resolution of an unknown hold without its ID, remote Turso migration tests and HTTPS acceptance remain open. No production writes are used for testing.

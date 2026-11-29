@@ -1,9 +1,9 @@
 """Add-ons at Wisata checkout (Contract 0.2 consumer): hotel and vehicle rental from the other providers.
 
-One basket, one simulated payment, all in this app:
+Legacy checkout helpers retained for historical data; basket_checkout.py owns new origin orders.
 
   main ticket booking (PENDING, itself a time-boxed hold)
-    1. hold every chosen add-on at its provider        (definite refusal -> continue without that add-on)
+    1. hold every chosen add-on at its provider (legacy helper only; current origin basket aborts on refusal)
     2. pay ONCE (simulated): the ticket booking becomes PAID
     3. confirm every held add-on, carrying the same simulated payment (provider records it as paid + voucher)
     any failure before the payment -> release every hold
