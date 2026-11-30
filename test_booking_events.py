@@ -276,3 +276,40 @@ class TestBookingEventFeed(unittest.TestCase):
             self.assertEqual(r.status_code,200)
             self.assertEqual([e['status'] for e in r.json['events']],['PENDING','CANCELLED'])
             self.assertEqual(r.json['events'][-1]['previousStatus'],'PENDING')
+
+
+class TestCanonicalBookingJournal(unittest.TestCase):
+    def test_atomic_provider_transitions_and_legacy_unpaid(self):
+        import interop
+        c=sqlite3.connect(':memory:')
+        self.addCleanup(c.close)
+        c.execute("""CREATE TABLE bookings(code TEXT PRIMARY KEY,destination_id INTEGER,visit_date TEXT,qty INTEGER,
+            status TEXT,source TEXT,paid_at TEXT,payment_reference TEXT,refund_amount INTEGER,total INTEGER,
+            expires_at TEXT,updated_at TEXT)""")
+        interop.install_cancel(c)
+        booking_events.install_canonical(c)
+        booking_events.install_canonical(c)
+        c.commit()
+        def hold(code):
+            c.execute("INSERT INTO bookings VALUES(?,12,'2027-01-01',1,'PENDING','interop:hotel',NULL,NULL,0,100,'2026-12-01','2026-11-30')",(code,))
+        def states():
+            return c.execute('SELECT status,previous_status,payment_state FROM canonical_booking_event_outbox ORDER BY sequence').fetchall()
+        hold('rollback');c.rollback();self.assertEqual(states(),[])
+        for code in ('release','expire','legacy','paid'): hold(code)
+        c.execute("UPDATE bookings SET status='CANCELLED' WHERE code='release'")
+        c.execute("UPDATE bookings SET status='EXPIRED' WHERE code='expire'")
+        c.execute("UPDATE bookings SET status='PAID',paid_at='2026-11-30' WHERE code='legacy'")
+        c.execute("UPDATE bookings SET status='PAID',paid_at='2026-11-30',payment_reference='PAY' WHERE code='paid'")
+        c.commit()
+        c.execute("UPDATE bookings SET status='REFUNDED',refund_amount=50 WHERE code='paid'")
+        c.execute("INSERT INTO interop_cancellations VALUES('hotel','c1','paid','fp',50,'partially_refunded','now')")
+        c.rollback()
+        self.assertEqual(len(states()),8)
+        c.execute("UPDATE bookings SET status='REFUNDED',refund_amount=50 WHERE code='paid'")
+        c.execute("INSERT INTO interop_cancellations VALUES('hotel','c1','paid','fp',50,'partially_refunded','now')")
+        c.execute("UPDATE bookings SET status='CANCELLED' WHERE code='legacy'")
+        c.execute("INSERT INTO interop_cancellations VALUES('hotel','c2','legacy','fp',0,'not_applicable','now')")
+        c.commit()
+        self.assertEqual(states()[4:],[('released','awaiting_payment','unpaid'),('expired','awaiting_payment','unpaid'),
+          ('reserved','awaiting_payment','not_applicable'),('reserved','awaiting_payment','paid'),
+          ('cancelled','reserved','partially_refunded'),('cancelled','reserved','not_applicable')])

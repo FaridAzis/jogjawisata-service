@@ -447,3 +447,40 @@ def scheduled_sync(connection, *, clock=None, providers=('hotel','transport'), f
             connection.rollback()
             results[peer]={'status':'unavailable'}
     return {'status':'ok','peers':results}
+
+# Candidate journal has an independent cursor; legacy feed remains unchanged.
+def install_canonical(connection):
+    for statement in (
+        """CREATE TABLE IF NOT EXISTS canonical_booking_event_outbox (
+ sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL,
+ resource_id TEXT NOT NULL, visit_date TEXT NOT NULL, end_date TEXT, quantity INTEGER NOT NULL CHECK(quantity>0),
+ status TEXT NOT NULL CHECK(status IN ('awaiting_payment','reserved','released','expired','cancelled')),
+ previous_status TEXT, previous_date TEXT, payment_state TEXT, occurred_at TEXT NOT NULL
+)""",
+        """CREATE TRIGGER IF NOT EXISTS canonical_wisata_insert_v1 AFTER INSERT ON bookings
+WHEN NEW.status IN ('PENDING','PAID') AND NEW.qty>0 BEGIN
+ INSERT INTO canonical_booking_event_outbox(event_type,resource_id,visit_date,quantity,status,previous_status,previous_date,payment_state,occurred_at) VALUES('booking.created',CAST(NEW.destination_id AS TEXT),NEW.visit_date,NEW.qty,CASE NEW.status WHEN 'PENDING' THEN 'awaiting_payment' WHEN 'PAID' THEN 'reserved' WHEN 'EXPIRED' THEN 'expired' ELSE 'cancelled' END,NULL,NULL,CASE WHEN NEW.status IN ('PENDING','EXPIRED','CANCELLED') THEN 'unpaid'
+ WHEN NEW.status='PAID' AND NEW.source LIKE 'interop:%' AND NEW.payment_reference IS NULL THEN 'not_applicable'
+ WHEN NEW.status='PAID' AND NEW.paid_at IS NOT NULL THEN 'paid'
+ WHEN NEW.status='REFUNDED' AND NEW.paid_at IS NOT NULL AND NEW.refund_amount=NEW.total THEN 'refunded'
+ WHEN NEW.status='REFUNDED' AND NEW.paid_at IS NOT NULL AND NEW.refund_amount>0 AND NEW.refund_amount<NEW.total THEN 'partially_refunded'
+ ELSE NULL END,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+END""",
+        """CREATE TRIGGER IF NOT EXISTS canonical_wisata_change_v1 AFTER UPDATE ON bookings
+WHEN NEW.status IN ('PENDING','PAID','EXPIRED','CANCELLED','REFUNDED') AND OLD.status IN ('PENDING','PAID','EXPIRED','CANCELLED','REFUNDED')
+ AND (NEW.status IS NOT OLD.status OR NEW.visit_date IS NOT OLD.visit_date OR NEW.destination_id IS NOT OLD.destination_id OR NEW.qty IS NOT OLD.qty OR NEW.payment_reference IS NOT OLD.payment_reference OR NEW.paid_at IS NOT OLD.paid_at)
+ AND NOT (COALESCE(NEW.source,'web') LIKE 'interop:%' AND OLD.status='PAID' AND NEW.status IN ('CANCELLED','REFUNDED'))
+ AND NOT (OLD.status='PENDING' AND NEW.status='EXPIRED' AND COALESCE(NEW.source,'web') NOT LIKE 'interop:%' AND OLD.expires_at>NEW.updated_at)
+ AND NEW.qty>0 BEGIN
+ INSERT INTO canonical_booking_event_outbox(event_type,resource_id,visit_date,quantity,status,previous_status,previous_date,payment_state,occurred_at) VALUES('booking.changed',CAST(NEW.destination_id AS TEXT),NEW.visit_date,NEW.qty,CASE WHEN OLD.status='PENDING' AND NEW.status='CANCELLED' THEN 'released' ELSE CASE NEW.status WHEN 'PENDING' THEN 'awaiting_payment' WHEN 'PAID' THEN 'reserved' WHEN 'EXPIRED' THEN 'expired' ELSE 'cancelled' END END,CASE OLD.status WHEN 'PENDING' THEN 'awaiting_payment' WHEN 'PAID' THEN 'reserved' WHEN 'EXPIRED' THEN 'expired' ELSE 'cancelled' END,OLD.visit_date,CASE WHEN NEW.status IN ('PENDING','EXPIRED','CANCELLED') THEN 'unpaid'
+ WHEN NEW.status='PAID' AND NEW.source LIKE 'interop:%' AND NEW.payment_reference IS NULL THEN 'not_applicable'
+ WHEN NEW.status='PAID' AND NEW.paid_at IS NOT NULL THEN 'paid'
+ WHEN NEW.status='REFUNDED' AND NEW.paid_at IS NOT NULL AND NEW.refund_amount=NEW.total THEN 'refunded'
+ WHEN NEW.status='REFUNDED' AND NEW.paid_at IS NOT NULL AND NEW.refund_amount>0 AND NEW.refund_amount<NEW.total THEN 'partially_refunded'
+ ELSE NULL END,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+END""",
+        """CREATE TRIGGER IF NOT EXISTS canonical_wisata_provider_cancel_v1 AFTER INSERT ON interop_cancellations BEGIN
+ INSERT INTO canonical_booking_event_outbox(event_type,resource_id,visit_date,quantity,status,previous_status,previous_date,payment_state,occurred_at) SELECT 'booking.changed',CAST(b.destination_id AS TEXT),b.visit_date,b.qty,'cancelled','reserved',b.visit_date,NEW.payment_state,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM bookings b WHERE b.code=NEW.hold_id AND b.qty>0;
+END""",
+    ):
+        connection.execute(statement)

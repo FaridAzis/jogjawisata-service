@@ -128,6 +128,7 @@ def init():
         basket_checkout.install(c)
         interop.install_cancel(c)
         booking_events.install(c)
+        booking_events.install_canonical(c)
         booking_events.install_catalog(c)
         interop_monitor.install(c)
         # Keep migration and seed in the same transaction.
@@ -965,7 +966,13 @@ def cancel_booking(code):
     conn.execute('BEGIN IMMEDIATE')
     if not basket_checkout.safe_to_cancel(conn,code):
         conn.rollback(); return err('Keranjang sedang diproses atau perlu rekonsiliasi',409,'BASKET_EXISTS')
-    cur=conn.execute("UPDATE bookings SET status='EXPIRED',updated_at=? WHERE code=? AND status='PENDING'",(now_iso(),code))
+    # Explicit cancellation keeps the old wire status EXPIRED but journals release.
+    stamp=now_iso()
+    cur=conn.execute("UPDATE bookings SET status='EXPIRED',updated_at=? WHERE code=? AND status='PENDING'",(stamp,code))
+    if cur.rowcount==1 and r['expires_at'] and r['expires_at']>stamp and not (r['source'] or 'web').startswith('interop:'):
+        conn.execute("""INSERT INTO canonical_booking_event_outbox(event_type,resource_id,visit_date,quantity,status,previous_status,previous_date,payment_state,occurred_at)
+            VALUES('booking.changed',?,?,?,'released','awaiting_payment',?,'unpaid',strftime('%Y-%m-%dT%H:%M:%fZ','now'))""",
+            (str(r['destination_id']),r['visit_date'],r['qty'],r['visit_date']))
     conn.commit()
     if cur.rowcount!=1: return err('Status pesanan berubah',409)
     return jsonify(booking(one(code)))
