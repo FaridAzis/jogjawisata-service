@@ -203,6 +203,9 @@ class Wisata02(unittest.TestCase):
 
     def test_pm_cancel_paid_refund_and_idempotency(self):
         from unittest.mock import patch
+        # Isolate this test's rate window without changing production limits.
+        rate_window=patch.dict(wisata._partner_reqs,{},clear=True)
+        rate_window.start(); self.addCleanup(rate_window.stop)
         body={'reason':'customer_request','refund':{'method':'simulated','reference':'REF-'+key()}}
         for days,pct in ((10,100),(1,50)):
             with self.subTest(days=days), patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'true'}):
@@ -237,6 +240,9 @@ class Wisata02(unittest.TestCase):
 
     def test_pm_cancel_disabled_and_legacy_no_payment(self):
         from unittest.mock import patch
+        # Isolate this test's rate window without changing production limits.
+        rate_window=patch.dict(wisata._partner_reqs,{},clear=True)
+        rate_window.start(); self.addCleanup(rate_window.stop)
         h=hold(self.first()).json; hid=h['holdId']
         self.assertEqual(act(hid,'confirm').status_code,200)
         body={'reason':'customer_request','refund':{'method':'simulated','reference':'REF-'+key()}}
