@@ -181,9 +181,10 @@ def attach(api_bp, deps):
             'expiresAt': iso_utc(r['expires_at']) if r['expires_at'] else None,
         }
         if r['status'] in ('REFUNDED', 'CANCELLED'):
-            cancellation = db().execute('SELECT payment_state FROM interop_cancellations WHERE hold_id=?', (r['code'],)).fetchone()
+            cancellation = db().execute('SELECT payment_state,refund_amount FROM interop_cancellations WHERE hold_id=?', (r['code'],)).fetchone()
             if cancellation:
                 out['paymentState'] = cancellation['payment_state']
+                out['refundAmount'] = cancellation['refund_amount']
         if state == 'reserved' and r['payment_reference']:
             out['payment'] = {'method': 'simulated', 'reference': r['payment_reference'],
                               'amount': r['total'], 'paidAt': iso_utc(r['paid_at']) if r['paid_at'] else None}
