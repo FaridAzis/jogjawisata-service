@@ -1,0 +1,15 @@
+# Pemetaan status JogjaWisata
+
+Usulan untuk review pemilik sistem dan PM berdasarkan interop.py, basket_checkout.py, addons.py dan booking_events.py. Acuan keputusan PM 30 November 2026 dan PR JogjaTrip #43 commit 07a066190dbd2339092a1ba0ec4496a8cbdbe48c. Penyedia tetap mengumumkan 0.2.0.
+
+| Dimensi | Bukti lokal | Proyeksi dan batas |
+| --- | --- | --- |
+| orderStatus | PREPARING, PAID_CONFIRMING, CONFIRMED, PARTIAL, CONFIRM_UNKNOWN | Sebelum bayar gunakan awaiting_payment saat hold siap. Confirm dengan hasil tidak pasti menjadi pending_confirmation. CONFIRMED dengan jurnal paid menjadi paid. PARTIAL dengan kegagalan pasti menjadi partially_fulfilled. LEGACY_REVIEW memerlukan rekonsiliasi. |
+| reservationState | bookings.status PENDING, PAID, EXPIRED, CANCELLED | awaiting_payment, reserved, expired, cancelled. Bila operasi release tercatat, proyeksi tampilan menjadi released. Wire release 0.2 tetap cancelled. |
+| paymentState | basket_orders.payment_state, pembayaran per baris, basket_refunds.amount | paid berasal dari bukti pembayaran. Untuk transaksi tanpa pembayaran gunakan not_applicable bila dibuktikan, dan pertahankan ketidakpastian bila bukti belum tersedia. Refund dibandingkan terhadap nominal yang dibayar untuk membedakan refunded dan partially_refunded. |
+| settlementState | allocatedTotal dan baris paid yang CONFIRMED | allocated untuk nilai yang dialokasikan. Refund pada baris gagal sebelum alokasi tercatat sebagai not_allocated di kode lama. Pembalikan atas alokasi yang sudah terjadi memerlukan jurnal reversed sejumlah refundAmount. |
+| cancellationState | RELEASED dan RELEASE_UNKNOWN pada jurnal add-on | Release hold berbeda dari pembatalan setelah bayar. State requested, done dan rejected memerlukan bukti hasil operasi cancel. |
+| refundState | basket_refunds berisi satu entri per baris yang dikembalikan | none tanpa pengajuan, done bila entri refund final ada. Respons lama memakai refunded pada refundState baris dan partially_refunded pada refundState induk. |
+| syncState | booking_events.py menyimpan event dan cursor per pembaca | Cursor saja tidak cukup untuk menyatakan current. Penentuan current, lagging dan failed membutuhkan hasil penarikan, waktu sukses dan kegagalan yang tercatat. |
+
+Persetujuan pemetaan, pengumuman schemaVersion 1, pembatalan reservasi berbayar dan bukti integrasi staging masih terbuka.

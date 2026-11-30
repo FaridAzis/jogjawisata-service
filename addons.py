@@ -127,7 +127,7 @@ def _day(d, n):
 
 def check_ready(provider):
     d = _call(provider, 'GET', '/capabilities')
-    ok = (d.get('contract') == '0.2.0' and d.get('provider') == provider and d.get('holds') is True and d.get('durableStorage') is True
+    ok = (d.get('contract') in ('0.2.0', '0.3.0') and d.get('provider') == provider and d.get('holds') is True and d.get('durableStorage') is True
           and d.get('holdTtlMinutes') == 15 and PROVIDERS[provider]['entity'] in (d.get('entityTypes') or []))
     if not ok:
         raise Rejected(503, 'NOT_READY')

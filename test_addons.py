@@ -24,6 +24,7 @@ class Fake:
         self.confirm_fail = {}   # provider -> (status, code) | 'timeout' | 'unrecorded'
         self.price = {'hotel': 900000, 'transport': 300000}
         self.no_payment = set()
+        self.contract = '0.2.0'
 
     def http(self, method, url, headers, body, timeout):
         provider = 'hotel' if 'hotel.invalid' in url else 'transport'
@@ -33,7 +34,7 @@ class Fake:
         assert headers['Authorization'].startswith('Bearer ')
         ent = 'lodging' if provider == 'hotel' else 'vehicle_rental'
         if path == '/capabilities':
-            return 200, {'contract': '0.2.0', 'provider': provider, 'holds': True, 'durableStorage': True, 'holdTtlMinutes': 15,
+            return 200, {'contract': self.contract, 'provider': provider, 'holds': True, 'durableStorage': True, 'holdTtlMinutes': 15,
                          'entityTypes': [ent], 'paymentSupported': provider not in self.no_payment, 'paymentMode': 'simulated' if provider not in self.no_payment else 'none'}
         if path.startswith('/offers'):
             return 200, {'provider': provider, 'generatedAt': '2026-01-01T00:00:00Z', 'offers': [
@@ -116,6 +117,20 @@ class AddonCheckout(unittest.TestCase):
 
     def status(self, code):
         return C.get(f'/api/v1/bookings/{code}', headers=self.auth).get_json()['status']
+
+    def test_partner_contract_rollout(self):
+        for provider in ('hotel', 'transport'):
+            for version in ('0.2.0', '0.3.0'):
+                with self.subTest(provider=provider, version=version):
+                    self.fake.contract = version
+                    self.assertTrue(addons.check_ready(provider))
+                    self.fake.no_payment.add(provider)
+                    self.assertFalse(addons.check_ready(provider))
+                    self.fake.no_payment.remove(provider)
+            self.fake.contract = '0.4.0'
+            with self.assertRaises(addons.Rejected) as rejection:
+                addons.check_ready(provider)
+            self.assertEqual(rejection.exception.code, 'NOT_READY')
 
     def test_01_one_basket_one_payment_paid_vouchers(self):
         code = self.booking()
