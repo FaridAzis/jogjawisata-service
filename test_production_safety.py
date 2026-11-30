@@ -86,3 +86,39 @@ class TestProductionSafety(unittest.TestCase):
                 self.assertTrue(app._ensure_staging_database())
                 self.assertTrue(c.get('/api/v1/health').json['databaseInitialized'])
             self.assertEqual(init.call_count,2)
+
+
+    def test_new_staging_credentials_preserve_legacy_and_never_authorize_production(self):
+        target='libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+        hotel='fixture-hotel-'+'h'*32
+        trans='fixture-trans-'+'t'*32
+        legacy='fixture-legacy-'+'l'*32
+        fixture={'VERCEL_ENV':'production','WISATA_STAGING_ONLY':'true',
+                 'PARTNER_KEYS':'hotel:'+legacy,
+                 'WISATA_STAGING_HOTEL_PARTNER_TOKEN':hotel,
+                 'WISATA_STAGING_TRANSPORT_PARTNER_TOKEN':trans}
+        def identity(key):
+            with app.app.test_request_context('/api/v1/interop/capabilities',
+                    headers={'Authorization':'Bearer '+key}):
+                return app.current_partner()
+        with patch.object(app,'IS_VERCEL',True), patch.object(app,'STAGING_RUNTIME',True), \
+             patch.object(app.db_turso,'TURSO_DATABASE_URL',target), \
+             patch.object(app.db_turso,'is_turso_configured',return_value=True), \
+             patch.dict('os.environ',fixture,clear=True):
+            self.assertEqual(identity(hotel),'hotel')
+            self.assertEqual(identity(trans),'transport')
+            self.assertEqual(identity(legacy),'hotel')
+            self.assertIsNone(identity('unknown-key'))
+            for extra in ({'WISATA_STAGING_ONLY':'false'},{'VERCEL_ENV':'preview'},
+                          {'WISATA_STAGING_HOTEL_PARTNER_TOKEN':trans},
+                          {'WISATA_STAGING_HOTEL_PARTNER_TOKEN':legacy},
+                          {'BOOKING_EVENT_FEED_KEYS':'hotel:'+hotel},
+                          {'INTEROP_LOG_READ_TOKEN':hotel}):
+                with self.subTest(extra=tuple(extra)), patch.dict('os.environ',extra):
+                    self.assertIsNone(identity(trans))
+                    self.assertEqual(identity(legacy),'hotel')
+            with patch.object(app.db_turso,'TURSO_DATABASE_URL','libsql://other.example.invalid'):
+                self.assertIsNone(identity(hotel))
+            with patch.object(app,'STAGING_RUNTIME',False):
+                self.assertIsNone(identity(hotel))
+                self.assertEqual(identity(legacy),'hotel')

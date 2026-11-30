@@ -263,6 +263,33 @@ def parse_partner_keys():
 # Run once at startup
 parse_partner_keys()
 
+# New staging credentials can be provisioned without reading or replacing the
+# legacy PARTNER_KEYS secret. They map to the existing provider identities.
+def _staging_partner_keys(legacy):
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()):
+        return {}
+    names = {peer: 'WISATA_STAGING_' + peer.upper() + '_PARTNER_TOKEN'
+             for peer in ('hotel', 'transport')}
+    keys = {peer: os.getenv(name, '') for peer, name in names.items()}
+    keys = {peer: key for peer, key in keys.items() if key}
+    if any(not 32 <= len(key) <= 256 or not key.isascii()
+           or any(c.isspace() or ord(c) < 33 for c in key) for key in keys.values()):
+        return {}
+    other = set(legacy.values()) | {ADMIN_TOKEN, SECRET_KEY}
+    for name, value in os.environ.items():
+        if name == 'BOOKING_EVENT_FEED_KEYS':
+            other.update(x.split(':', 1)[1].strip() for x in value.split(',') if ':' in x)
+        elif name not in names.values() and name.endswith(('_TOKEN', '_SECRET', '_PASSWORD', '_SIGNING_KEY')):
+            other.add(value)
+    if len(set(keys.values())) != len(keys) or set(keys.values()) & other:
+        return {}
+    return keys
+
+
 def current_partner():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
@@ -270,6 +297,9 @@ def current_partner():
     token = auth[7:].strip()
     partner_map = parse_partner_keys()
     for partner, key in partner_map.items():
+        if hmac.compare_digest(key, token):
+            return partner
+    for partner, key in _staging_partner_keys(partner_map).items():
         if hmac.compare_digest(key, token):
             return partner
     return None
