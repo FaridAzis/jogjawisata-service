@@ -901,3 +901,15 @@ class TestScheduledBasketRecovery(unittest.TestCase):
             self.assertEqual(c.execute('SELECT state FROM basket_recovery').fetchone()[0],'manual_required')
             self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_refunds').fetchone()[0],0)
             provider.assert_not_called()
+
+
+class FinalContractRefundProofTests(unittest.TestCase):
+    def test_refund_must_be_a_safe_idr_integer(self):
+        limit = 9_007_199_254_740_991
+        def proof(amount, total):
+            return basket_checkout._cancel_amount({'reservationState': 'cancelled',
+                'paymentState': 'refunded', 'refundAmount': amount}, total)
+        self.assertEqual(proof(limit, limit), (limit, 'refunded'))
+        self.assertIsNone(proof(limit+1, limit+1))
+        self.assertIsNone(proof(True, 1))
+        self.assertIsNone(proof(1.0, 1))

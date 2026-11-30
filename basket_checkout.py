@@ -633,7 +633,7 @@ def _cancel_identity(d,item,code):
 def _cancel_amount(d,total):
     if not isinstance(d,dict) or d.get('reservationState')!='cancelled': return None
     amount=d.get('refundAmount')
-    if type(amount) is not int or not 0<=amount<=total: return None
+    if type(amount) is not int or not 0<=amount<=min(total, 9_007_199_254_740_991): return None
     state=d.get('paymentState')
     # A previously paid line cannot become legacy unpaid.
     expected='refunded' if amount==total else 'partially_refunded' if amount>0 else 'paid'
