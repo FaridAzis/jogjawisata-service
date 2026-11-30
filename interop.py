@@ -29,6 +29,19 @@ PHONE_RE = re.compile(r'^[0-9+\- ]{9,20}$')
 HOLD_FIELDS = {'offerId', 'quantity', 'customer', 'externalRef', 'consent', 'notes'}
 CUSTOMER_FIELDS = {'name', 'email', 'phone'}
 REGION_PREFIX = 'diy:'
+CANCEL_FLAG = 'INTEROP_CANCEL_ENABLED'
+
+def install_cancel(connection):
+    # Immutable result and key ownership are committed with the inventory release.
+    connection.execute("""CREATE TABLE IF NOT EXISTS interop_cancellations (
+        partner TEXT NOT NULL, idem_key TEXT NOT NULL, hold_id TEXT NOT NULL UNIQUE,
+        fingerprint TEXT NOT NULL, refund_amount INTEGER NOT NULL,
+        payment_state TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(partner,idem_key)
+    )""")
+
+def cancel_enabled():
+    return os.getenv(CANCEL_FLAG, '') == 'true'
 
 
 def attach(api_bp, deps):
@@ -42,6 +55,7 @@ def attach(api_bp, deps):
     now_iso = deps['now_iso']
     new_code = deps['new_code']
     parse_visit = deps['parse_visit']
+    refund_percent = deps['refund_percent']
 
     def ierr(status, code, message):
         # Contract shape {code, message}; `error` keeps the legacy Wisata envelope readable.
@@ -166,6 +180,10 @@ def attach(api_bp, deps):
             'fulfillmentState': 'not_assigned',
             'expiresAt': iso_utc(r['expires_at']) if r['expires_at'] else None,
         }
+        if r['status'] == 'REFUNDED':
+            cancellation = db().execute('SELECT payment_state FROM interop_cancellations WHERE hold_id=?', (r['code'],)).fetchone()
+            if cancellation:
+                out['paymentState'] = cancellation['payment_state']
         if state == 'reserved' and r['payment_reference']:
             out['payment'] = {'method': 'simulated', 'reference': r['payment_reference'],
                               'amount': r['total'], 'paidAt': iso_utc(r['paid_at']) if r['paid_at'] else None}
@@ -191,6 +209,7 @@ def attach(api_bp, deps):
             'holds': True, 'holdTtlMinutes': HOLD_TTL_MIN, 'durableStorage': durable(), 'location': 'region',
             'requiredCustomerFields': ['name', 'email'], 'optionalCustomerFields': ['phone'],
             'maxQuantity': MAX_QTY, 'paymentSupported': True, 'paymentMode': 'simulated',
+            **({'cancelSupported': True} if cancel_enabled() and durable() else {}),
         })
 
     # ── GET /interop/offers ──────────────────────────────────────────────────
@@ -415,8 +434,8 @@ def attach(api_bp, deps):
             return ierr(409, 'IDEMPOTENCY_CONFLICT', 'The key was used for a different confirm body.')
         if r['status'] == 'EXPIRED':
             return ierr(409, 'HOLD_EXPIRED', 'Hold expired before confirmation.')
-        if r['status'] == 'CANCELLED':
-            return ierr(409, 'HOLD_RELEASED', 'Hold was released.')
+        if r['status'] in ('CANCELLED','REFUNDED'):
+            return ierr(409, 'HOLD_RELEASED', 'Hold was released or cancelled.')
         return jsonify(hold_value(r))
 
     # ── POST /interop/holds/{id}/release ─────────────────────────────────────
@@ -434,3 +453,59 @@ def attach(api_bp, deps):
             db().commit()
             r = hold_row(partner, hold_id)
         return jsonify(hold_value(r))
+
+
+    # Draft Contract 0.3 cancellation: do not advertise until rollout gates are met.
+    @api_bp.post('/interop/holds/<hold_id>/cancel')
+    def interop_cancel(hold_id):
+        partner, r, e = guarded(hold_id)
+        if e:
+            return e
+        key = request.headers.get('Idempotency-Key', '')
+        raw = request.get_data(cache=True)
+        if len(raw)>2000 or request.mimetype != 'application/json':
+            return ierr(400,'BAD_JSON','Invalid cancellation body.')
+        body = request.get_json(silent=True)
+        refund = body.get('refund') if isinstance(body,dict) else None
+        if (not isinstance(body,dict) or set(body)!={'reason','refund'} or body['reason']!='customer_request'
+                or not isinstance(refund,dict) or set(refund)!={'method','reference'}
+                or refund['method']!='simulated' or not isinstance(refund['reference'],str)
+                or not REF_RE.fullmatch(refund['reference'])):
+            return ierr(400,'BAD_JSON','Invalid simulated refund request.')
+        fingerprint = hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        conn = db()
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            prior = conn.execute('SELECT * FROM interop_cancellations WHERE partner=? AND idem_key=?',(partner,key)).fetchone()
+            if prior:
+                conn.rollback()
+                if prior['hold_id']!=hold_id or prior['fingerprint']!=fingerprint:
+                    return ierr(409,'IDEMPOTENCY_CONFLICT','The cancellation key was used for another request.')
+                return jsonify(reservationState='cancelled',paymentState=prior['payment_state'],refundAmount=prior['refund_amount'])
+            if not cancel_enabled():
+                conn.rollback()
+                return ierr(503,'INTEROP_NOT_CONFIGURED','Cancellation is not enabled.')
+            row = conn.execute('SELECT * FROM bookings WHERE code=? AND source=?',(hold_id,'interop:'+partner)).fetchone()
+            # Legacy confirms without a payment reference remain untouched; no fabricated refund.
+            if not row or row['status']!='PAID' or not row['payment_reference'] or not row['paid_at']:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','A confirmed reservation with a recorded simulated payment is required.')
+            pct = refund_percent((date.fromisoformat(row['visit_date'])-date.today()).days)
+            if not pct:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','Cancellation is not permitted on or after the visit date.')
+            amount = row['total']*pct//100
+            state = 'refunded' if amount==row['total'] else 'partially_refunded' if amount>0 else 'paid'
+            now = now_iso()
+            changed = conn.execute("UPDATE bookings SET status='REFUNDED',refund_amount=?,refund_reason='customer_request',updated_at=? WHERE code=? AND source=? AND status='PAID'",
+                                   (amount,now,hold_id,'interop:'+partner))
+            if changed.rowcount!=1:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','Reservation state changed.')
+            conn.execute('INSERT INTO interop_cancellations(partner,idem_key,hold_id,fingerprint,refund_amount,payment_state,created_at) VALUES(?,?,?,?,?,?,?)',
+                         (partner,key,hold_id,fingerprint,amount,state,now))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return jsonify(reservationState='cancelled',paymentState=state,refundAmount=amount)

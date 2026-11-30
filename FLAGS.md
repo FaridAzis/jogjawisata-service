@@ -16,3 +16,7 @@ Baseline `ba4d9e6fa45a7576409d2d167f2be905ee3275d7`. Contract 0.3 [PR #43](https
 ## Pending
 
 Reconcile with the approved canonical template. Add explicit opt-in gates for new booking-feed scheduling and cancellation where absent. Test missing/false/true values, credential separation, and safe drain/reconciliation before activation. Never turn off recovery for outstanding transactions. Verify staging settings without printing secrets. Production remains unchanged. This inventory does not complete the PM flag implementation task.
+
+## Candidate cancellation implementation
+
+`INTEROP_CANCEL_ENABLED` defaults off; exact string `true` enables new cancellation requests. Existing successful cancellation replay remains accessible after flag off. Owner: Wisata developer/operator. Do not enable on staging or production until legacy unpaid policy, canonical event/status mapping, capability acceptance, durable journal tests and the PM gates are complete. Cancellation follows existing ticket policy (100% at >=3 days, 50% at 1–2 days, not allowed same day or after), and only refunds a reservation with explicit simulated payment proof. Legacy confirm without a payment reference is rejected for cancellation pending canonical clarification. No canonical v1 event claim; the existing outbox records the state transition but legacy feed paymentState projection still needs alignment. Rollback: false for new cancellations; preserve journal and GET/replay.

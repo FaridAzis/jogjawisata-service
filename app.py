@@ -126,6 +126,7 @@ def init():
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_source_external_ref ON bookings(source, external_ref) WHERE external_ref IS NOT NULL")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
         basket_checkout.install(c)
+        interop.install_cancel(c)
         booking_events.install(c)
         booking_events.install_catalog(c)
         interop_monitor.install(c)
@@ -1461,7 +1462,7 @@ CORS(app, resources={r"/api/*": {
 import interop
 interop.attach(api_bp, dict(db=db, current_partner=current_partner, check_partner_rate_limit=check_partner_rate_limit,
     unit_price=unit_price, sold=sold, expire_stale=expire_stale, now_iso=now_iso, new_code=new_code,
-    parse_visit=parse_visit, db_path=lambda: DB))
+    parse_visit=parse_visit, refund_percent=refund_percent, db_path=lambda: DB))
 
 @api_bp.get('/readiness')
 def readiness():

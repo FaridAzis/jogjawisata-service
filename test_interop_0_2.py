@@ -201,6 +201,54 @@ class Wisata02(unittest.TestCase):
         self.assertEqual((c.status_code, c.json['paymentState']), (200, 'paid'))
         self.assertNotIn('payment', c.json)
 
+    def test_pm_cancel_paid_refund_and_idempotency(self):
+        from unittest.mock import patch
+        body={'reason':'customer_request','refund':{'method':'simulated','reference':'REF-'+key()}}
+        for days,pct in ((10,100),(1,50)):
+            with self.subTest(days=days), patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'true'}):
+                visit=(date.today()+timedelta(days=days)).isoformat()
+                o=next(x for x in offers(startDate=visit,limit=100).json['offers'] if x['totalPrice']>=2)
+                h=hold(o).json; hid=h['holdId']
+                route=f'{P}/holds/{hid}/cancel'
+                idem=key(); headers={**H,'Idempotency-Key':idem}
+                self.assertEqual(C.post(route,json=body,headers=headers).json['code'],'CANCEL_NOT_ALLOWED')
+                pay={'payment':{'method':'simulated','reference':'PAY-'+key(),'amount':h['totalPrice']}}
+                self.assertEqual(C.post(f'{P}/holds/{hid}/confirm',json=pay,headers={**H,'Idempotency-Key':key()}).status_code,200)
+                self.assertEqual(C.post(route,json=body,headers={**T,'Idempotency-Key':key()}).status_code,404)
+                before=next((x['remaining'] for x in offers(startDate=visit,limit=100).json['offers'] if x['resourceId']==o['resourceId']),0)
+                r=C.post(route,json=body,headers=headers)
+                self.assertEqual(r.status_code,200,r.get_data(as_text=True))
+                amount=h['totalPrice']*pct//100
+                expected={'reservationState':'cancelled','paymentState':'refunded' if pct==100 else 'partially_refunded','refundAmount':amount}
+                self.assertEqual(r.json,expected)
+                self.assertEqual(self.rows(hid)['refund_amount'],amount)
+                after=next(x['remaining'] for x in offers(startDate=visit,limit=100).json['offers'] if x['resourceId']==o['resourceId'])
+                self.assertEqual(after,before+h['quantity'])
+                self.assertEqual(C.get(f'{P}/holds/{hid}',headers=H).json['paymentState'],expected['paymentState'])
+                self.assertNotIn('voucher',C.get(f'{P}/holds/{hid}',headers=H).json)
+                self.assertEqual(C.post(route,json=body,headers=headers).json,expected)
+                changed={**body,'refund':{**body['refund'],'reference':'REF-other'}}
+                self.assertEqual(C.post(route,json=changed,headers=headers).json['code'],'IDEMPOTENCY_CONFLICT')
+                self.assertEqual(C.post(route,json=body,headers={**H,'Idempotency-Key':key()}).json['code'],'CANCEL_NOT_ALLOWED')
+                self.assertEqual(act(hid,'confirm').status_code,409)
+                with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'false'}):
+                    self.assertEqual(C.post(route,json=body,headers=headers).json,expected)
+                    self.assertFalse(C.get(P+'/capabilities',headers=H).json.get('cancelSupported',False))
+
+    def test_pm_cancel_disabled_and_legacy_no_payment(self):
+        from unittest.mock import patch
+        h=hold(self.first()).json; hid=h['holdId']
+        self.assertEqual(act(hid,'confirm').status_code,200)
+        body={'reason':'customer_request','refund':{'method':'simulated','reference':'REF-'+key()}}
+        route=f'{P}/holds/{hid}/cancel'
+        headers={**H,'Idempotency-Key':key()}
+        with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'false'}):
+            self.assertEqual(C.post(route,json=body,headers=headers).status_code,503)
+        with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'true'}):
+            self.assertEqual(C.post(route,json=body,headers=headers).json['code'],'CANCEL_NOT_ALLOWED')
+        self.assertEqual(self.rows(hid)['status'],'PAID')
+        self.assertEqual(self.rows(hid)['refund_amount'],0)
+
     def test_06_confirm_release_after_confirm_and_ownership(self):
         o = self.first(); hid = hold(o).json['holdId']
         self.assertEqual(C.get(f'{P}/holds/{hid}', headers=T).status_code, 404)  # another partner cannot read it
