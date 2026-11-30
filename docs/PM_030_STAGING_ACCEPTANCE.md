@@ -9,7 +9,7 @@ Status: **candidate / NOT accepted**, 2026-11-30. Final reference: [PM decisions
 - Record exact source SHA, deployment ID, database identity (non-secret), flags, scope=staging, peer origins, token separation checks, test time UTC/WIB. Never print credentials, raw customer details or payment secrets.
 - Run the final pinned checker in read-only mode first. Run the legacy 0.2 checker in isolated staging and the final checker mutation mode only after verifying the exact approved origin and synthetic fixture inventory. Final checker requires `--staging-ack` equal to the staging origin, `--confirm`, separate partner identities and event reader when advertised. Never target production with a mutating checker.
 - Require canonical event schema v1, transitions HOLD/RELEASE/EXPIRE/CONFIRM/CANCEL/payment/direct booking, reception by both peer providers, exclusive cursor, no advance on failure, replay, no PII, authoritative recheck. Measure lag using event occurredAt and persisted receiver timestamp; p95 <=5 min for Workers; record actual Wisata lag. Require 30 simultaneous holds against one unit and a separate direct/partner race, with only one success and no oversell.
-- Final canonical checker local 51/51, previous 30-way hold and browser/API green; newly added direct/partner race still needs CI result. Remote HTTPS staging remains pending.
+- Final local checker 51/51; 30-way hold, direct/partner race, migration replay, API/browser and actual three-provider loopback integration passed on candidate `47c1d31`. Remote HTTPS staging remains pending.
 
 ## Acceptance evidence matrix — owner origin JogjaWisata
 
@@ -36,3 +36,9 @@ Also retain separate E8/E9 recovery regression evidence. Global PM acceptance is
 5. Trip booking, Monitor and option B last. Advertise 0.3.0 only after all four production consumers compatible. Keep historical 0.2 wire and journal replay. Disable new work on rollback, retain existing records/cursors and drain recovery, never erase evidence.
 
 This runbook does not authorize production activation. Each step must have owner + PM evidence. No production test transaction without separate explicit PM approval.
+
+## Remote storage checker (manual)
+
+The existing `Canonical checker - dedicated remote Turso staging` workflow offers `contract=legacy` (default, original pin and 26 checks) and `contract=final` (pinned PM final, canonical event and both cancellation reconciliation proofs, zero failures/skips). Run the latter only on reviewed candidate code and the protected `interop-staging` environment with approved isolated database credentials. It exercises a loopback HTTP server backed by remote Turso, **not** deployed HTTPS staging. No automatic final-mode remote run is enabled. Preserve the existing legacy workflow and do not treat the added option as acceptance evidence until it has actually passed.
+
+As of 2026-11-30, `vercel.json` disables automatic previews for `feat/pm-dual-contract`; the separate staging project must be used for intentional approved deployment. Its existing deployment was READY but Git source SHA was unavailable through the deployment metadata; do not infer it is the current candidate. Verify staging DB host and all required flags before deploying. Main project Turso credentials are configured for both preview and production; avoid running any write tests on shared-project previews. No storage cleanup or production setting change is authorized by this runbook.
