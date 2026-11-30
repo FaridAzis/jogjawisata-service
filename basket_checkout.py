@@ -46,6 +46,12 @@ SCHEMA = (
        refund_amount INTEGER, payment_state TEXT, error_code TEXT,
        PRIMARY KEY(booking_code,item_id), CHECK(refund_amount IS NULL OR refund_amount>=0)
     )""",
+    """CREATE TABLE IF NOT EXISTS basket_primary_cancellations (
+        booking_code TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL CHECK(state IN ('requested','done','manual_required')),
+        refund_amount INTEGER CHECK(refund_amount IS NULL OR refund_amount>=0),
+        payment_state TEXT, error_code TEXT
+    )""",
 )
 
 def install(conn):
@@ -124,15 +130,19 @@ def result(conn,code):
                 line['voucher']=None  # a dispatched cancellation may already have invalidated it
         lines.append(line)
     reversed_total=sum(x['refund_amount'] for x in cancelled.values() if x['state']=='done')
+    primary=conn.execute('SELECT * FROM basket_primary_cancellations WHERE booking_code=?',(code,)).fetchone()
+    primary_refund=primary['refund_amount'] if primary and primary['state']=='done' else 0
+    reversed_total+=primary_refund
     refunded=sum(x['amount'] for x in recorded.values())+reversed_total
-    allocated=(row['ticket_total'] if row['payment_state']=='paid' else 0)+sum(x['totalPrice']-x.get('settlementReversedAmount',0) for x in lines if x['settlementState'] in ('allocated','reversed'))
-    return {'status':('CANCEL_PENDING' if any(x['armed'] and x['state']=='pending_confirmation' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state']),'order':{'orderId':code,'currency':'IDR','simulation':True,
+    allocated=(row['ticket_total']-primary_refund if row['payment_state']=='paid' else 0)+sum(x['totalPrice']-x.get('settlementReversedAmount',0) for x in lines if x['settlementState'] in ('allocated','reversed'))
+    return {'status':('CANCELLED' if primary and primary['state']=='done' else 'CANCEL_PENDING' if primary and primary['state']=='requested' else 'CANCEL_PENDING' if any(x['armed'] and x['state']=='pending_confirmation' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state']),'order':{'orderId':code,'currency':'IDR','simulation':True,
         'paymentState':row['payment_state'],'paymentReference':row['payment_reference'] if row['payment_state']=='paid' else None,
         'ticketTotal':row['ticket_total'],'totalPrice':row['total'],
         'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated-refunded if row['payment_state']=='paid' else 0,
-        'refundState':'partially_refunded' if refunded else 'none','refundedTotal':refunded,'settlementReversedTotal':reversed_total,
+        'refundState':('refunded' if refunded==row['total'] else 'partially_refunded') if refunded else 'none','refundedTotal':refunded,'settlementReversedTotal':reversed_total,
         'netPaidTotal':row['total']-refunded if row['payment_state']=='paid' else 0,
-        'settlementState':'allocated' if row['state']=='CONFIRMED' else 'pending',
+        'settlementState':'reversed' if primary and primary['state']=='done' else 'allocated' if row['state']=='CONFIRMED' else 'pending',
+        'primaryCancellation':({'state':primary['state'],'refundAmount':primary['refund_amount'],'paymentState':primary['payment_state'],'reference':primary['reference'],'errorCode':primary['error_code']} if primary else None),
         'processing':bool(row['owner']),'recoveryAvailable':not row['owner'] or _stale(row)},'addons':lines}
 
 def _stamp():
@@ -577,4 +587,58 @@ def cancel_confirmed_addons(conn,code,requested,now):
             save('pending_confirmation' if journal['armed'] or e.code!='CANCEL_NOT_ALLOWED' else 'rejected',e.code)
         except addons.Unknown:
             save('pending_confirmation','OUTCOME_UNKNOWN')
+    return result(conn,code),None
+
+
+def cancel_whole_basket(conn,code,now,refund_policy):
+    """Customer-requested full basket cancellation; provider rules determine refunds.
+    Never void the primary ticket before every paid add-on is authoritatively cancelled.
+    """
+    if os.getenv('BASKET_CANCEL_ENABLED','')!='true':
+        return result(conn,code),'CANCEL_DISABLED'
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        row=order(conn,code)
+        existing=conn.execute('SELECT * FROM basket_primary_cancellations WHERE booking_code=?',(code,)).fetchone()
+        if existing and existing['state']=='done':
+            conn.rollback();return result(conn,code),None
+        ticket=conn.execute('SELECT * FROM bookings WHERE code=?',(code,)).fetchone()
+        lines=items(conn,code)
+        if not row or row['state']!='CONFIRMED' or row['owner'] or row['payment_state']!='paid' or not lines or any(i['state']!='CONFIRMED' or i['payment_state']!='paid' or not i['hold_id'] for i in lines):
+            conn.rollback();return result(conn,code),'CANCEL_NOT_READY'
+        amount=refund_policy(ticket,row) if ticket else None
+        if amount is None or type(amount) is not int or not 0<=amount<=row['ticket_total']:
+            conn.rollback();return result(conn,code),'PRIMARY_CANCEL_NOT_ALLOWED'
+        conn.execute("""INSERT INTO basket_primary_cancellations(booking_code,reference,state)
+            VALUES(?,?,'requested') ON CONFLICT(booking_code) DO UPDATE SET state='requested',error_code=NULL WHERE state!='done'""",
+            (code,'REF-'+_hash('primary-cancel',code)[:40]))
+        conn.commit()
+    except Exception:
+        conn.rollback();raise
+    _,error=cancel_confirmed_addons(conn,code,[i['item_id'] for i in lines],now)
+    if error:return result(conn,code),error
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        primary=conn.execute('SELECT * FROM basket_primary_cancellations WHERE booking_code=?',(code,)).fetchone()
+        if primary['state']=='done':
+            conn.rollback();return result(conn,code),None
+        evidence=cancellations(conn,code)
+        if any(evidence.get(i['item_id'],{}).get('state')!='done' for i in lines):
+            conn.rollback();return result(conn,code),'ADDON_CANCEL_INCOMPLETE'
+        ticket=conn.execute('SELECT * FROM bookings WHERE code=?',(code,)).fetchone()
+        current=order(conn,code)
+        amount=refund_policy(ticket,current) if ticket and current else None
+        if amount is None or type(amount) is not int or not 0<=amount<=current['ticket_total'] or current['owner'] or current['state']!='CONFIRMED':
+            conn.execute("UPDATE basket_primary_cancellations SET state='manual_required',error_code='PRIMARY_POLICY_CHANGED' WHERE booking_code=?",(code,))
+            conn.commit();return result(conn,code),'PRIMARY_CANCEL_NOT_ALLOWED'
+        state='refunded' if amount==current['ticket_total'] else 'partially_refunded' if amount else 'paid'
+        changed=conn.execute("""UPDATE bookings SET status='REFUNDED',refund_amount=?,refund_reason='customer_request',updated_at=?
+            WHERE code=? AND status='PAID' AND source='web' AND total=?""",(amount,now(),code,current['ticket_total']))
+        if changed.rowcount!=1:raise ClaimLost('primary cancellation changed')
+        changed=conn.execute("""UPDATE basket_primary_cancellations SET state='done',refund_amount=?,payment_state=?,error_code=NULL
+            WHERE booking_code=? AND state='requested'""",(amount,state,code))
+        if changed.rowcount!=1:raise ClaimLost('primary cancellation claim changed')
+        conn.commit()
+    except Exception:
+        conn.rollback();raise
     return result(conn,code),None

@@ -690,3 +690,36 @@ class TestConfirmedAddonCancellation(unittest.TestCase):
             basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
             self.assertEqual(len(calls),2)
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM basket_cancellations').fetchone()[0],1)
+
+
+    def test_whole_basket_only_cancels_primary_after_all_remote_proof(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        c.execute("CREATE TABLE bookings(code TEXT PRIMARY KEY,status TEXT,source TEXT,total INTEGER,refund_amount INTEGER,refund_reason TEXT,updated_at TEXT)")
+        basket_checkout.install(c)
+        code='WIS-WHOLE';i='b'*32
+        c.execute("INSERT INTO bookings VALUES(?,'PAID','web',100,0,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_orders VALUES(?,'fp','CONFIRMED','paid','PAY-QA','simulated',100,400,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRMED','H-1',300,NULL,'{\"code\":\"V-1\"}','paid',NULL)",(code,i))
+        c.commit()
+        d={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,i),'offerId':'offer','currency':'IDR','simulation':True,'totalPrice':300,'reservationState':'reserved','paymentState':'paid','payment':{'method':'simulated','reference':'PAY-QA','amount':300},'voucher':{'code':'V-1'}}
+        supported=False;posts=[]
+        def call(provider,method,path,key=None,body=None):
+            if path=='/capabilities':return {'provider':'hotel','contract':'0.2.0','durableStorage':True,'cancelSupported':supported}
+            if method=='GET':return dict(d)
+            posts.append(key);d.update(reservationState='cancelled',paymentState='partially_refunded',refundAmount=150)
+            return {'reservationState':'cancelled','paymentState':'partially_refunded','refundAmount':150}
+        now=lambda:'2026-11-30'
+        policy=lambda ticket,order:50 if ticket['status']=='PAID' else None
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'true'}),mock.patch.object(addons,'_call',side_effect=call):
+            _,error=basket_checkout.cancel_whole_basket(c,code,now,lambda *_:None)
+            self.assertEqual(error,'PRIMARY_CANCEL_NOT_ALLOWED');self.assertEqual(posts,[])
+            _,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertEqual(error,'ADDON_CANCEL_INCOMPLETE')
+            self.assertEqual(c.execute('SELECT status FROM bookings').fetchone()[0],'PAID')
+            supported=True
+            out,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertIsNone(error);self.assertEqual(out['status'],'CANCELLED')
+            self.assertEqual(out['order']['refundedTotal'],200);self.assertEqual(out['order']['allocatedTotal'],200);self.assertEqual(out['order']['pendingAllocation'],0)
+            self.assertEqual(c.execute('SELECT refund_amount FROM bookings').fetchone()[0],50)
+            replay,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertEqual(replay,out);self.assertEqual(len(posts),1)

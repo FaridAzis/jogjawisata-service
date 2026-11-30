@@ -919,6 +919,23 @@ def cancel_confirmed_addons(code):
     if error: return jsonify({**out,'code':error}),409
     return jsonify(out)
 
+@api_bp.post('/bookings/<code>/basket/cancel')
+def cancel_paid_basket(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    if (r['source'] or 'web')!='web': return err('Pesanan partner dikelola origin',409)
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or body.get('consent') is not True or body.get('cancelAll') is not True:
+        return err('Konfirmasi pembatalan seluruh keranjang wajib',400,'INVALID_CANCEL_REQUEST')
+    def policy(ticket,order):
+        if not ticket or ticket['status']!='PAID' or ticket['source']!='web' or ticket['total']!=order['ticket_total'] or not ticket['paid_at']: return None
+        pct=refund_percent((date.fromisoformat(ticket['visit_date'])-date.today()).days)
+        return ticket['total']*pct//100 if pct else None
+    out,error=basket_checkout.cancel_whole_basket(db(),code,now_iso,policy)
+    if error:return jsonify({**out,'code':error}),409
+    return jsonify(out)
+
 @api_bp.post('/bookings/<code>/checkout')
 def checkout_basket(code):
     """Origin owns one simulated payment; never silently drop selected services."""
