@@ -189,6 +189,16 @@ def register(blueprint, database, staff_authorized=lambda: False):
         header=request.headers.get('Authorization','')
         if not 32<=len(secret)<=256 or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode()):
             return jsonify(code='UNAUTHORIZED',message='Scheduler credential required'),401
+        if os.getenv('BOOKING_EVENT_SYNC_ENABLED','')!='true':
+            return jsonify(peers=sync_all(database()))  # existing explicit scheduler contract
+        return jsonify(scheduled_sync(database()))
+
+    @blueprint.get('/internal/booking-events/cron')
+    def vercel_event_cron():
+        secret=os.getenv('CRON_SECRET','')
+        header=request.headers.get('Authorization','')
+        if not 32<=len(secret)<=256 or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode()):
+            return jsonify(code='UNAUTHORIZED',message='Cron credential required'),401
         return jsonify(scheduled_sync(database()))
 
     @blueprint.post('/admin/catalog-events/sync')

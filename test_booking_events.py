@@ -258,6 +258,13 @@ class TestBookingEventFeed(unittest.TestCase):
         with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production'}):
             self.assertEqual(booking_events.revisions(self.conn),{'hotel':0,'transport':0})
 
+    def test_vercel_cron_requires_separate_secret_and_opt_in(self):
+        secret='cron-fixture-only-secret-123456789'
+        path='/api/v1/internal/booking-events/cron'
+        with patch.dict(os.environ,{'CRON_SECRET':secret,'BOOKING_EVENT_SYNC_ENABLED':'false'}):
+            self.assertEqual(self.client.get(path,headers={'Authorization':'Bearer '+self.token}).status_code,401)
+            self.assertEqual(self.client.get(path,headers={'Authorization':'Bearer '+secret}).json['status'],'disabled')
+
     def test_itinerary_feed_auth_and_delete_event(self):
         other='local-itinerary-event-token-123456789'
         with patch.dict(os.environ,{'BOOKING_EVENT_FEED_KEYS':'hotel:'+self.token+',itinerary:'+other}):
