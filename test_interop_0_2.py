@@ -248,6 +248,44 @@ class Wisata02(unittest.TestCase):
             with sqlite3.connect(os.environ['DB_PATH']) as conn:
                 conn.execute('UPDATE destinations SET daily_quota=? WHERE id=?',(quota,resource))
 
+    def test_05c_direct_booking_and_partner_hold_share_last_ticket(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+        day=(date.today()+timedelta(days=75)).isoformat()
+        email='race-'+uuid.uuid4().hex+'@example.test'
+        C.post('/api/auth/register',json={'name':'Fixture QA','email':email,'password':'fixture-pass-123'})
+        user=C.post('/api/auth/login',json={'email':email,'password':'fixture-pass-123'}).json['token']
+        with sqlite3.connect(os.environ['DB_PATH']) as conn:
+            resource,quota=conn.execute('SELECT id,daily_quota FROM destinations ORDER BY id LIMIT 1').fetchone()
+            conn.execute('UPDATE destinations SET daily_quota=1 WHERE id=?',(resource,))
+        try:
+            with patch.dict(wisata._partner_reqs,{},clear=True), patch('webhooks.emit_event'):
+                offer=next(o for o in offers(startDate=day,limit=100).json['offers'] if o['resourceId']==str(resource))
+                barrier=Barrier(2,timeout=10)
+                def attempt(direct):
+                    barrier.wait()
+                    with wisata.app.test_client() as client:
+                        if direct:
+                            res=client.post('/api/v1/bookings',json={'destination_id':resource,'visit_date':day,'qty':1,'name':'Fixture QA','email':email},headers={'Authorization':'Bearer '+user})
+                        else:
+                            res=client.post(P+'/holds',json={'offerId':offer['offerId'],'externalRef':'MIXED-'+uuid.uuid4().hex,'consent':True,'customer':{'name':'Fixture QA','email':email}},headers={**H,'Idempotency-Key':key()})
+                        return res.status_code,res.json
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    replies=list(pool.map(attempt,(True,False)))
+                self.assertEqual(sorted(status for status,data in replies),[201,409],replies)
+                self.assertNotIn(str(resource),[o['resourceId'] for o in offers(startDate=day,limit=100).json['offers']])
+                with sqlite3.connect(os.environ['DB_PATH']) as conn:
+                    self.assertEqual(conn.execute("SELECT SUM(qty) FROM bookings WHERE destination_id=? AND visit_date=? AND status='PENDING'",(resource,day)).fetchone()[0],1)
+                if replies[0][0]==201:
+                    self.assertEqual(C.post('/api/v1/bookings/'+replies[0][1]['code']+'/cancel',headers={'Authorization':'Bearer '+user}).status_code,200)
+                else:
+                    self.assertEqual(act(replies[1][1]['holdId'],'release').status_code,200)
+                self.assertIn(str(resource),[o['resourceId'] for o in offers(startDate=day,limit=100).json['offers']])
+        finally:
+            with sqlite3.connect(os.environ['DB_PATH']) as conn:
+                conn.execute('UPDATE destinations SET daily_quota=? WHERE id=?',(quota,resource))
+
     def test_06b_simulated_payment_on_confirm(self):
         self.assertTrue(C.get(P + '/capabilities', headers=H).json['paymentSupported'])
         o = offers().json['offers'][0]
