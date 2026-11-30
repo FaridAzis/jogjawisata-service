@@ -37,3 +37,13 @@ jobs:
       - run: pip install -r requirements.txt pytest playwright
       - run: python -m playwright install --with-deps chromium
       - run: python -m pytest test_deep_link_browser.py -q
+        env:
+          QA_BROWSER_EVIDENCE: browser-evidence
+      - name: Upload synthetic candidate browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wisata-candidate-browser-fixtures
+          path: browser-evidence/*.png
+          retention-days: 7
+          if-no-files-found: warn

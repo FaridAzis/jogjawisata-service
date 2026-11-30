@@ -42,7 +42,8 @@ def server():
     port = _free_port()
     env = dict(os.environ, DB_PATH=os.path.join(tmp, 'w.db'), PORT=str(port), SECRET_KEY='test-secret',
                WEBHOOK_SECRET='')
-    env.pop('VERCEL', None)
+    for key in ('VERCEL','TURSO_DATABASE_URL','TURSO_AUTH_TOKEN'):
+        env.pop(key, None)
     proc = subprocess.Popen([sys.executable, os.path.join(HERE, 'app.py')], cwd=HERE, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     base = f'http://127.0.0.1:{port}'
@@ -91,6 +92,13 @@ def page(browser):
     pg.on('pageerror', lambda e: pg.errors.append(str(e)))
     yield pg
     ctx.close()
+
+
+def _evidence(page, name):
+    folder=os.environ.get('QA_BROWSER_EVIDENCE')
+    if folder:
+        os.makedirs(folder,exist_ok=True)
+        page.screenshot(path=os.path.join(folder,name+'.png'),full_page=True)
 
 
 def _open(page, base, query, hash_=''):
@@ -476,6 +484,7 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     page.locator('.basket-offer').nth(0).click()
     page.locator('.basket-offer').nth(1).click()
     assert page.locator('.basket-offer.selected').count()==2
+    _evidence(page,'wisata-native-selection')
     page.fill('#basketPhone','081234567890')
     page.check('#basketConsent')
     page.click('.pay-method[data-id="qris"]')
@@ -487,6 +496,7 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     assert state['status_reads']>=2
     assert page.is_disabled('#btnPayNow')
     assert page.locator('.eticket').count()==0
+    _evidence(page,'wisata-review-required')
     assert not page.errors
 
 
@@ -592,6 +602,7 @@ def test_partial_refund_receipt_preserves_confirmed_voucher(server,page):
     assert state['writes']==[{'itemIds':[item],'consent':True}]
     assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
     assert page.locator('#refundUnfulfilledBtn').count()==0
+    _evidence(page,'wisata-partial-refund')
     assert not page.errors
 
 
