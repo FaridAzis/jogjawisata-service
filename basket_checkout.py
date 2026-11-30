@@ -1,3 +1,4 @@
+import sqlite3
 """Origin-owned simulated basket. Contract 0.2 provider APIs remain unchanged.
 
 A durable exclusive claim prevents concurrent checkout/compensation. An interrupted
@@ -486,7 +487,7 @@ def _execute_checkout(conn,code,requests,customer,now,owner):
     # compensate an ambiguous paid transition as though it were unpaid.
     try:
         paid=_pay(conn,code,owner,now)
-    except Exception:
+    except sqlite3.IntegrityError:
         current=order(conn,code)
         primary=conn.execute('SELECT status,paid_at,payment_reference FROM bookings WHERE code=?',(code,)).fetchone()
         if not (current and current['owner']==owner and current['payment_state']=='unpaid' and primary and primary['status'] in ('PENDING','EXPIRED','CANCELLED') and not primary['paid_at'] and not primary['payment_reference']):
