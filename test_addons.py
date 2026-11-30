@@ -131,6 +131,26 @@ class AddonCheckout(unittest.TestCase):
                 addons.check_ready(provider)
             self.assertEqual(rejection.exception.code, 'NOT_READY')
 
+    def test_primary_payment_failure_rolls_back_both_receipts_and_releases(self):
+        code=self.booking()
+        c=sqlite3.connect(self.db_path)
+        c.execute("""CREATE TRIGGER qa_reject_paid AFTER UPDATE OF payment_state ON basket_orders
+            WHEN NEW.payment_state='paid' BEGIN SELECT RAISE(ABORT,'fixture failure'); END""")
+        c.commit();c.close()
+        try:
+            out=self.checkout(code)
+            self.assertEqual(out.status_code,409,out.get_data(as_text=True))
+            self.assertEqual(out.json['status'],'REVIEW_REQUIRED')
+            self.assertEqual(out.json['order']['paymentState'],'unpaid')
+            self.assertTrue(all(i['state']=='RELEASED' for i in out.json['addons']))
+            self.assertFalse(any(x[2].endswith('/confirm') for x in self.fake.calls))
+            self.assertEqual(self.status(code),'PENDING')
+            c=sqlite3.connect(self.db_path)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_recovery WHERE booking_code=?',(code,)).fetchone()[0],0)
+            c.close()
+        finally:
+            c=sqlite3.connect(self.db_path);c.execute('DROP TRIGGER IF EXISTS qa_reject_paid');c.commit();c.close()
+
     def test_01_one_basket_one_payment_paid_vouchers(self):
         code = self.booking()
         r = self.checkout(code)

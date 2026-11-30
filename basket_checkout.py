@@ -383,8 +383,11 @@ def _pay(conn,code,owner,now):
         r=order(conn,code)
         if not r or r['owner']!=owner or r['payment_state']!='unpaid':
             raise RuntimeError('basket claim lost')
-        if any(x['state']!='HELD' for x in items(conn,code)):
+        lines=items(conn,code)
+        if any(x['state']!='HELD' or not x['hold_id'] for x in lines) or r['total']!=r['ticket_total']+sum(x['expected_total'] for x in lines):
             raise RuntimeError('basket not fully held')
+        if not lines and not conn.execute('SELECT 1 FROM basket_review_history WHERE booking_code=? AND new_reference=?',(code,r['payment_reference'])).fetchone():
+            raise RuntimeError('empty basket requires explicit review')
         try:
             if any((datetime.fromisoformat(x['expires_at'].replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()<=30 for x in items(conn,code)):
                 conn.rollback()
@@ -394,7 +397,7 @@ def _pay(conn,code,owner,now):
             return False
         current=now()
         cur=conn.execute("""UPDATE bookings SET status='PAID',paid_at=?,payment_method=?,payment_reference=?,updated_at=?
-            WHERE code=? AND status='PENDING' AND expires_at>? AND total=?""",
+            WHERE code=? AND source='web' AND status='PENDING' AND expires_at>? AND total=?""",
             (current,r['payment_method'],r['payment_reference'],current,code,current,r['ticket_total']))
         if cur.rowcount!=1:
             conn.rollback()
@@ -479,8 +482,17 @@ def _execute_checkout(conn,code,requests,customer,now,owner):
             _item_update(conn,code,item,owner,state='HOLD_UNKNOWN',error_code='OUTCOME_UNKNOWN')
             _abort(conn,code,owner,now(),held_order)
             return result(conn,code),None
-    # No compensation on unexpected DB/commit failure; durable claim remains for review.
-    if not _pay(conn,code,owner,now):
+    # On DB failure, re-read both durable receipts before any release. Never
+    # compensate an ambiguous paid transition as though it were unpaid.
+    try:
+        paid=_pay(conn,code,owner,now)
+    except Exception:
+        current=order(conn,code)
+        primary=conn.execute('SELECT status,paid_at,payment_reference FROM bookings WHERE code=?',(code,)).fetchone()
+        if not (current and current['owner']==owner and current['payment_state']=='unpaid' and primary and primary['status'] in ('PENDING','EXPIRED','CANCELLED') and not primary['paid_at'] and not primary['payment_reference']):
+            raise
+        paid=False
+    if not paid:
         _abort(conn,code,owner,now(),held_order)
         return result(conn,code),None
     reference=order(conn,code)['payment_reference']
