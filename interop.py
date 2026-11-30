@@ -180,7 +180,7 @@ def attach(api_bp, deps):
             'fulfillmentState': 'not_assigned',
             'expiresAt': iso_utc(r['expires_at']) if r['expires_at'] else None,
         }
-        if r['status'] == 'REFUNDED':
+        if r['status'] in ('REFUNDED', 'CANCELLED'):
             cancellation = db().execute('SELECT payment_state FROM interop_cancellations WHERE hold_id=?', (r['code'],)).fetchone()
             if cancellation:
                 out['paymentState'] = cancellation['payment_state']
@@ -486,19 +486,25 @@ def attach(api_bp, deps):
                 conn.rollback()
                 return ierr(503,'INTEROP_NOT_CONFIGURED','Cancellation is not enabled.')
             row = conn.execute('SELECT * FROM bookings WHERE code=? AND source=?',(hold_id,'interop:'+partner)).fetchone()
-            # Legacy confirms without a payment reference remain untouched; no fabricated refund.
-            if not row or row['status']!='PAID' or not row['payment_reference'] or not row['paid_at']:
+            # Contract 0.2 empty confirm uses local PAID but has no simulated payment receipt.
+            # Never calculate a refund from the hold total alone.
+            if not row or row['status']!='PAID':
                 conn.rollback()
-                return ierr(409,'CANCEL_NOT_ALLOWED','A confirmed reservation with a recorded simulated payment is required.')
+                return ierr(409,'CANCEL_NOT_ALLOWED','A confirmed reservation is required.')
+            if row['payment_reference'] and not row['paid_at']:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','Payment evidence requires reconciliation.')
+            paid = bool(row['payment_reference'] and row['paid_at'])
             pct = refund_percent((date.fromisoformat(row['visit_date'])-date.today()).days)
             if not pct:
                 conn.rollback()
                 return ierr(409,'CANCEL_NOT_ALLOWED','Cancellation is not permitted on or after the visit date.')
-            amount = row['total']*pct//100
-            state = 'refunded' if amount==row['total'] else 'partially_refunded' if amount>0 else 'paid'
+            amount = row['total']*pct//100 if paid else 0
+            state = ('refunded' if amount==row['total'] else 'partially_refunded' if amount>0 else 'paid') if paid else 'not_applicable'
+            local_status = 'REFUNDED' if paid else 'CANCELLED'
             now = now_iso()
-            changed = conn.execute("UPDATE bookings SET status='REFUNDED',refund_amount=?,refund_reason='customer_request',updated_at=? WHERE code=? AND source=? AND status='PAID'",
-                                   (amount,now,hold_id,'interop:'+partner))
+            changed = conn.execute("UPDATE bookings SET status=?,refund_amount=?,refund_reason='customer_request',updated_at=? WHERE code=? AND source=? AND status='PAID'",
+                                   (local_status,amount,now,hold_id,'interop:'+partner))
             if changed.rowcount!=1:
                 conn.rollback()
                 return ierr(409,'CANCEL_NOT_ALLOWED','Reservation state changed.')

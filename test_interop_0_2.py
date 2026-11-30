@@ -243,16 +243,34 @@ class Wisata02(unittest.TestCase):
         # Isolate this test's rate window without changing production limits.
         rate_window=patch.dict(wisata._partner_reqs,{},clear=True)
         rate_window.start(); self.addCleanup(rate_window.stop)
-        h=hold(self.first()).json; hid=h['holdId']
-        self.assertEqual(act(hid,'confirm').status_code,200)
+        o=self.first()
+        h=hold(o).json; hid=h['holdId']
+        confirmed=act(hid,'confirm')
+        self.assertEqual(confirmed.status_code,200)
+        self.assertEqual(confirmed.json['paymentState'],'paid')  # unchanged 0.2 wire
+        self.assertNotIn('payment',confirmed.json)
+        self.assertEqual(act(hid,'release').json['code'],'ALREADY_CONFIRMED')
         body={'reason':'customer_request','refund':{'method':'simulated','reference':'REF-'+key()}}
         route=f'{P}/holds/{hid}/cancel'
         headers={**H,'Idempotency-Key':key()}
         with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'false'}):
             self.assertEqual(C.post(route,json=body,headers=headers).status_code,503)
-        with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'true'}):
-            self.assertEqual(C.post(route,json=body,headers=headers).json['code'],'CANCEL_NOT_ALLOWED')
         self.assertEqual(self.rows(hid)['status'],'PAID')
+        before=next((x['remaining'] for x in offers(limit=100).json['offers'] if x['resourceId']==o['resourceId']),0)
+        expected={'reservationState':'cancelled','paymentState':'not_applicable','refundAmount':0}
+        with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'true'}):
+            response=C.post(route,json=body,headers=headers)
+            self.assertEqual(response.status_code,200,response.get_data(as_text=True))
+            self.assertEqual(response.json,expected)
+            self.assertEqual(C.post(route,json=body,headers=headers).json,expected)
+            self.assertEqual(C.post(route,json=body,headers={**H,'Idempotency-Key':key()}).json['code'],'CANCEL_NOT_ALLOWED')
+        result=C.get(f'{P}/holds/{hid}',headers=H).json
+        self.assertEqual((result['reservationState'],result['paymentState']),('cancelled','not_applicable'))
+        self.assertNotIn('payment',result)
+        self.assertNotIn('voucher',result)
+        after=next(x['remaining'] for x in offers(limit=100).json['offers'] if x['resourceId']==o['resourceId'])
+        self.assertEqual(after,before+h['quantity'])
+        self.assertEqual(self.rows(hid)['status'],'CANCELLED')
         self.assertEqual(self.rows(hid)['refund_amount'],0)
 
     def test_06_confirm_release_after_confirm_and_ownership(self):
