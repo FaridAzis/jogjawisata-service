@@ -122,3 +122,42 @@ class TestProductionSafety(unittest.TestCase):
             with patch.object(app,'STAGING_RUNTIME',False):
                 self.assertIsNone(identity(hotel))
                 self.assertEqual(identity(legacy),'hotel')
+
+
+    def test_expiring_staging_qa_is_read_only_and_isolated(self):
+        token='Q'*48
+        target='libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+        host='https://jogjawisata-interop-staging.vercel.app'
+        fixture={'VERCEL_ENV':'production','WISATA_STAGING_ONLY':'true','BOOKING_EVENT_SCOPE':'staging',
+                 'WISATA_STAGING_READONLY_QA_SHA256':app.hashlib.sha256(token.encode()).hexdigest(),
+                 'WISATA_STAGING_READONLY_QA_EXPIRES_AT':'1800000600',
+                 'PARTNER_KEYS':'hotel:legacy-fixture-'+'x'*32}
+        def identity(path='/api/v1/interop/capabilities', method='GET', base=host, key=token):
+            with app.app.test_request_context(path, method=method, base_url=base,
+                    headers={'Authorization':'Bearer '+key}):
+                return app.current_partner()
+        with patch.object(app,'IS_VERCEL',True), patch.object(app,'STAGING_RUNTIME',True), \
+             patch.object(app.db_turso,'TURSO_DATABASE_URL',target), \
+             patch.object(app.db_turso,'is_turso_configured',return_value=True), \
+             patch.object(app.time,'time',return_value=1800000000), patch.dict('os.environ',fixture,clear=True):
+            self.assertEqual(identity(),'qa-readonly')
+            self.assertEqual(identity('/api/v1/interop/offers'),'qa-readonly')
+            self.assertEqual(identity(key='legacy-fixture-'+'x'*32),'hotel')
+            self.assertIsNone(identity(key='X'*48))
+            for path,method in [('/api/v1/interop/offers','POST'),('/api/v1/interop/holds','POST'),
+                    ('/api/v1/interop/holds/QA','GET'),('/api/v1/interop/booking-events','GET'),
+                    ('/api/v1/partner/bookings','GET'),('/api/v1/interop/log','GET')]:
+                with self.subTest(path=path,method=method):
+                    self.assertIsNone(identity(path,method))
+            self.assertIsNone(identity(base='https://example.invalid'))
+            for extra in ({'WISATA_STAGING_READONLY_QA_EXPIRES_AT':'1799999999'},
+                          {'WISATA_STAGING_READONLY_QA_EXPIRES_AT':'1800001801'},
+                          {'WISATA_STAGING_READONLY_QA_SHA256':''},
+                          {'BOOKING_EVENT_SCOPE':'production'},{'VERCEL_ENV':'preview'},
+                          {'WISATA_STAGING_ONLY':'false'}):
+                with self.subTest(extra=extra),patch.dict('os.environ',extra):
+                    self.assertIsNone(identity())
+            with patch.object(app.db_turso,'TURSO_DATABASE_URL','libsql://other.example.invalid'):
+                self.assertIsNone(identity())
+            with patch.object(app,'STAGING_RUNTIME',False):
+                self.assertIsNone(identity())

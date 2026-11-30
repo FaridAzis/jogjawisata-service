@@ -290,6 +290,30 @@ def _staging_partner_keys(legacy):
     return keys
 
 
+def _staging_readonly_qa(token):
+    # An expiring digest, not a reusable partner credential. No hold, event,
+    # legacy partner or admin route is authorized by this isolated principal.
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()
+            and request.host == 'jogjawisata-interop-staging.vercel.app'
+            and request.method == 'GET'
+            and request.path in ('/api/v1/interop/capabilities', '/api/v1/interop/offers')):
+        return False
+    digest = os.getenv('WISATA_STAGING_READONLY_QA_SHA256', '')
+    expires = os.getenv('WISATA_STAGING_READONLY_QA_EXPIRES_AT', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', digest) or not re.fullmatch(r'[0-9]{10}', expires):
+        return False
+    if not 0 < int(expires) - time.time() <= 1800:
+        return False
+    if not re.fullmatch(r'[A-Za-z0-9_-]{48}', token):
+        return False
+    return hmac.compare_digest(hashlib.sha256(token.encode('ascii')).hexdigest(), digest)
+
+
 def current_partner():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
@@ -302,6 +326,8 @@ def current_partner():
     for partner, key in _staging_partner_keys(partner_map).items():
         if hmac.compare_digest(key, token):
             return partner
+    if _staging_readonly_qa(token):
+        return 'qa-readonly'
     return None
 
 def check_partner_rate_limit(partner_name):
