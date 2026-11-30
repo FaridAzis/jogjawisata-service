@@ -128,6 +128,7 @@ def result(conn,code):
                     settlementReversedAmount=cancellation['refund_amount'],voucher=None,refundEligible=False)
             elif cancellation['armed'] and cancellation['state']=='pending_confirmation':
                 line['voucher']=None  # a dispatched cancellation may already have invalidated it
+        line['canonical']=canonical_line(line,cancellation,refund)
         lines.append(line)
     reversed_total=sum(x['refund_amount'] for x in cancelled.values() if x['state']=='done')
     primary=conn.execute('SELECT * FROM basket_primary_cancellations WHERE booking_code=?',(code,)).fetchone()
@@ -135,7 +136,13 @@ def result(conn,code):
     reversed_total+=primary_refund
     refunded=sum(x['amount'] for x in recorded.values())+reversed_total
     allocated=(row['ticket_total']-primary_refund if row['payment_state']=='paid' else 0)+sum(x['totalPrice']-x.get('settlementReversedAmount',0) for x in lines if x['settlementState'] in ('allocated','reversed'))
-    return {'status':('CANCELLED' if primary and primary['state']=='done' else 'CANCEL_PENDING' if primary and primary['state']=='requested' else 'CANCEL_PENDING' if any(x['armed'] and x['state']=='pending_confirmation' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state']),'order':{'orderId':code,'currency':'IDR','simulation':True,
+    status=('CANCELLED' if primary and primary['state']=='done' else 'CANCEL_PENDING' if primary and primary['state']=='requested' else 'CANCEL_PENDING' if any(x['armed'] and x['state']=='pending_confirmation' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state'])
+    order_status=canonical_order_status(status,lines)
+    canonical={'orderStatus':order_status,'paymentState':('refunded' if refunded==row['total'] else 'partially_refunded') if refunded else row['payment_state'],
+        'settlementState':'reversed' if reversed_total else 'allocated' if row['payment_state']=='paid' and row['total']==allocated+refunded else None,
+        'cancellationState':'done' if primary and primary['state']=='done' else 'requested' if primary or any(x['state'] not in ('done','rejected') for x in cancelled.values()) else 'done' if any(x['state']=='done' for x in cancelled.values()) else 'rejected' if cancelled else 'none',
+        'refundState':'pending' if status=='CANCEL_PENDING' else 'done' if refunded else 'none'}
+    return {'status':status,'orderStatus':order_status,'order':{'orderId':code,'currency':'IDR','simulation':True,'canonical':canonical,
         'paymentState':row['payment_state'],'paymentReference':row['payment_reference'] if row['payment_state']=='paid' else None,
         'ticketTotal':row['ticket_total'],'totalPrice':row['total'],
         'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated-refunded if row['payment_state']=='paid' else 0,
@@ -642,3 +649,22 @@ def cancel_whole_basket(conn,code,now,refund_policy):
     except Exception:
         conn.rollback();raise
     return result(conn,code),None
+
+
+def canonical_order_status(state,lines):
+    if state=='CANCELLED': return 'cancelled'
+    if state=='CANCEL_PENDING' or (state!='PREPARING' and any(x['state'] in ('HOLD_UNKNOWN','HOLD_IN_FLIGHT','CONFIRM_UNKNOWN','CONFIRM_PENDING','RELEASE_UNKNOWN','RELEASE_PENDING','HELD') for x in lines)):return 'pending_confirmation'
+    if state in ('PARTIAL','PARTIALLY_FULFILLED'):return 'partially_fulfilled'
+    if state=='CONFIRMED':return 'paid'
+    if state in ('NONE','REVIEW_REQUIRED'):return 'draft'
+    if state=='PREPARING':return 'awaiting_payment'
+    return 'pending_confirmation'
+
+def canonical_line(line,cancellation,refund):
+    requested=bool(cancellation and cancellation['state'] not in ('done','rejected'))
+    unresolved=bool(requested and cancellation['armed'])
+    return {'reservationState':None if unresolved else 'cancelled' if line['state']=='CANCELLED' else 'reserved' if line['state']=='CONFIRMED' else 'awaiting_payment' if line['state']=='HELD' else None,
+        'paymentState':'refunded' if refund else line['paymentState'] if line['paymentState'] in ('unpaid','paid','failed','refunded','partially_refunded','not_applicable') else None,
+        'settlementState':line['settlementState'] if line['settlementState'] in ('allocated','reversed') else None,
+        'cancellationState':'done' if cancellation and cancellation['state']=='done' else 'rejected' if cancellation and cancellation['state']=='rejected' else 'requested' if requested else 'none',
+        'refundState':'done' if refund or line.get('refundAmount',0)>0 else 'pending' if unresolved else 'none'}

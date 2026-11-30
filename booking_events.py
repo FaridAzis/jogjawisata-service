@@ -504,3 +504,13 @@ END""",
 END""",
     ):
         connection.execute(statement)
+
+def booking_sync_view(connection,clock=None):
+    scope=os.getenv('BOOKING_EVENT_SCOPE','')
+    if scope not in _ORIGINS or os.getenv('BOOKING_EVENT_SYNC_ENABLED','')!='true':return {}
+    now=(clock or (lambda:int(time.time()*1000)))()
+    try:
+        rows=connection.execute('SELECT provider,sync_state,last_attempt_ms,last_success_ms,next_attempt_ms FROM booking_event_sync_state WHERE scope=?',(scope,)).fetchall()
+        return {r['provider']:{'syncState':'lagging' if r['sync_state']=='current' and now-(r['last_success_ms'] or 0)>240000 else r['sync_state'],
+            'lastAttemptMs':r['last_attempt_ms'],'lastSuccessMs':r['last_success_ms'],'nextAttemptMs':r['next_attempt_ms']} for r in rows}
+    except Exception:return {}

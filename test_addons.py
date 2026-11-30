@@ -718,8 +718,16 @@ class TestConfirmedAddonCancellation(unittest.TestCase):
             self.assertEqual(c.execute('SELECT status FROM bookings').fetchone()[0],'PAID')
             supported=True
             out,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
-            self.assertIsNone(error);self.assertEqual(out['status'],'CANCELLED')
+            self.assertIsNone(error);self.assertEqual(out['status'],'CANCELLED');self.assertEqual(out['orderStatus'],'cancelled');self.assertEqual(out['order']['canonical']['paymentState'],'partially_refunded');self.assertEqual(out['addons'][0]['canonical']['refundState'],'done')
             self.assertEqual(out['order']['refundedTotal'],200);self.assertEqual(out['order']['allocatedTotal'],200);self.assertEqual(out['order']['pendingAllocation'],0)
             self.assertEqual(c.execute('SELECT refund_amount FROM bookings').fetchone()[0],50)
             replay,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
             self.assertEqual(replay,out);self.assertEqual(len(posts),1)
+
+
+    def test_canonical_unknown_is_not_success(self):
+        self.assertEqual(basket_checkout.canonical_order_status('PARTIAL',[{'state':'CONFIRM_UNKNOWN'}]),'pending_confirmation')
+        self.assertEqual(basket_checkout.canonical_order_status('PARTIAL',[{'state':'CONFIRM_FAILED'}]),'partially_fulfilled')
+        line={'state':'CONFIRM_UNKNOWN','paymentState':'unknown','settlementState':'pending'}
+        self.assertIsNone(basket_checkout.canonical_line(line,None,None)['reservationState'])
+        self.assertIsNone(basket_checkout.canonical_line(line,None,None)['paymentState'])

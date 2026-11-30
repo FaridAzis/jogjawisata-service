@@ -13,3 +13,7 @@ Usulan untuk review pemilik sistem dan PM berdasarkan interop.py, basket_checkou
 | syncState | booking_events.py menyimpan event dan cursor per pembaca | Cursor saja tidak cukup untuk menyatakan current. Penentuan current, lagging dan failed membutuhkan hasil penarikan, waktu sukses dan kegagalan yang tercatat. |
 
 Persetujuan pemetaan, pengumuman schemaVersion 1, pembatalan reservasi berbayar dan bukti integrasi staging masih terbuka.
+
+## Candidate runtime projection
+
+Origin responses preserve legacy fields and add orderStatus, order.canonical and addons[].canonical. Unknown reservation/payment evidence remains null; pending cancellation is not success. Scoped sync evidence is read from scheduler journal; four-minute freshness is a conservative candidate threshold, not measured SLA. Approval and staging evidence remain mandatory. Primary and per-line cancellation journals now exist behind disabled-by-default flags.
