@@ -140,6 +140,25 @@ class Wisata02(unittest.TestCase):
              patch('db_turso.is_durable', return_value=False):
             self.assertIs(C.get(P + '/capabilities', headers=H).json['durableStorage'], False)
 
+    def test_canonical_event_capability_requires_durability_and_distinct_reader(self):
+        from unittest.mock import patch
+        reader = 'fixture-event-reader-only-0123456789'
+        with patch.dict(os.environ, {'BOOKING_EVENT_CANONICAL_ENABLED':'true',
+                                     'BOOKING_EVENT_FEED_KEYS':'hotel:'+reader}):
+            self.assertFalse(C.get(P+'/capabilities', headers=H).json.get('bookingEvents',False))
+            with patch('db_turso.is_turso_configured', return_value=True), patch('db_turso.is_durable', return_value=True):
+                caps = C.get(P+'/capabilities', headers=H).json
+                self.assertEqual(caps['contract'],'0.2.0')
+                self.assertIs(caps['bookingEvents'],True)
+                self.assertEqual(C.get(P+'/booking-events',headers=H).status_code,401)
+                self.assertEqual(C.get(P+'/capabilities',headers={'Authorization':'Bearer '+reader}).status_code,401)
+                self.assertEqual(C.get(P+'/booking-events',headers={'Authorization':'Bearer '+reader}).status_code,200)
+                for bad in ('', 'hotel:'+H['Authorization'][7:], 'hotel:'+reader+',transport:'+reader):
+                    with patch.dict(os.environ, {'BOOKING_EVENT_FEED_KEYS':bad}):
+                        self.assertFalse(C.get(P+'/capabilities',headers=H).json.get('bookingEvents',False))
+                with patch.dict(os.environ, {'BOOKING_EVENT_CANONICAL_ENABLED':'false'}):
+                    self.assertFalse(C.get(P+'/capabilities',headers=H).json.get('bookingEvents',False))
+
     def test_02_offers_shape_filters_and_region_form(self):
         o = self.first(regionId='diy:kabupaten-sleman', quantity=2, limit=3)
         self.assertEqual((o['provider'], o['entityType'], o['priceUnit'], o['regionId']), ('wisata', 'tourist_attraction', 'ticket', 'diy:kabupaten-sleman'))

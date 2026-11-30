@@ -82,27 +82,50 @@ def install_catalog(connection):
             VALUES('{kind}',CAST({row}.id AS TEXT),{price},{capacity},strftime('%Y-%m-%dT%H:%M:%fZ','now'));
             END""")
 
+def _reader_keys():
+    keys = {}
+    for item in os.getenv('BOOKING_EVENT_FEED_KEYS', '').split(','):
+        if not item.strip():
+            continue
+        peer, sep, key = item.strip().partition(':')
+        key = key.strip()
+        if (not sep or peer not in ('hotel', 'transport', 'itinerary') or peer in keys
+                or not 32 <= len(key) <= 256 or any(c.isspace() for c in key)):
+            return {}
+        keys[peer] = key
+    if len(set(keys.values())) != len(keys):
+        return {}
+    # A reader credential must never be usable as a transaction or staff token.
+    other = {item.split(':', 1)[1].strip() for item in os.getenv('PARTNER_KEYS', '').split(',') if ':' in item}
+    other.update(value for name, value in os.environ.items()
+                 if name.endswith(('_TOKEN', '_SECRET', '_PASSWORD')))
+    if set(keys.values()) & other:
+        return {}
+    return keys
+
+
+def canonical_feed_ready(connection):
+    if os.getenv('BOOKING_EVENT_CANONICAL_ENABLED', '') != 'true' or not _reader_keys():
+        return False
+    try:
+        base = 1000000000000
+        old = connection.execute('SELECT COALESCE(MAX(sequence),0) FROM booking_event_outbox').fetchone()[0]
+        current = connection.execute('SELECT COALESCE(MAX(sequence),0) FROM canonical_booking_event_outbox').fetchone()[0]
+        return old < base and current <= 9007199254740991 - base
+    except Exception:
+        return False
+
+
 def _authorized():
     header = request.headers.get('Authorization', '')
     if not header.startswith('Bearer '):
         return False
     token = header[7:].strip()
-    if len(token) < 32 or len(token) > 256:
+    if not 32 <= len(token) <= 256:
         return False
-    keys = {}
-    for item in os.getenv('BOOKING_EVENT_FEED_KEYS', '').split(','):
-        peer, sep, key = item.strip().partition(':')
-        if not item.strip():
-            continue
-        if not sep:
-            return False
-        if peer not in ('hotel', 'transport', 'itinerary') or peer in keys or len(key) < 32 or len(key) > 256:
-            return False
-        keys[peer] = key
-    if len(set(keys.values())) != len(keys):
-        return False
-    matches=[peer for peer,key in keys.items() if hmac.compare_digest(token.encode(),key.encode())]
+    matches = [peer for peer, key in _reader_keys().items() if hmac.compare_digest(token.encode(), key.encode())]
     return matches[0] if matches else False
+
 
 def register(blueprint, database, staff_authorized=lambda: False):
     @blueprint.get('/interop/booking-events')

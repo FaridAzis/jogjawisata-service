@@ -17,6 +17,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 
 from flask import jsonify, request
+import booking_events
 
 CONTRACT_VERSION = '0.2.0'
 HOLD_TTL_MIN = 15
@@ -217,6 +218,7 @@ def attach(api_bp, deps):
             'requiredCustomerFields': ['name', 'email'], 'optionalCustomerFields': ['phone'],
             'maxQuantity': MAX_QTY, 'paymentSupported': True, 'paymentMode': 'simulated',
             **({'cancelSupported': True} if cancel_enabled() and durable() else {}),
+            **({'bookingEvents': True} if durable() and booking_events.canonical_feed_ready(db()) else {}),
         })
 
     # ── GET /interop/offers ──────────────────────────────────────────────────
