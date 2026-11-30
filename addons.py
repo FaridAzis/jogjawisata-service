@@ -99,6 +99,7 @@ def _call(provider, method, path, key=None, body=None, query=None):
     headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + token}
     trace=interop_monitor.trace_header()
     if trace: headers['X-Trace-ID']=trace
+    headers.update(interop_monitor.outgoing_trace_headers())
     if key:
         headers['Idempotency-Key'] = key
     if body is not None:

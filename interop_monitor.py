@@ -7,6 +7,9 @@ import json
 import re
 import time
 import uuid
+import secrets
+from contextvars import ContextVar
+from contextlib import contextmanager
 from flask import g, has_request_context, jsonify, request, current_app
 
 DDL="""CREATE TABLE IF NOT EXISTS interop_trace(
@@ -35,15 +38,55 @@ def operation(method,path):
         return path.rsplit('/',1)[1] if path.endswith(('/confirm','/release')) else 'status'
     return None
 
+_origin_trace=ContextVar('interop_origin_trace',default=None)
+
+def parse_traceparent(value):
+    match=re.fullmatch(r'00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})',value or '')
+    if not match or int(match[1],16)==0 or int(match[2],16)==0:return None
+    return (match[1],match[3])
+
+@contextmanager
+def origin_trace(correlation):
+    if correlation and re.fullmatch(r'WIS-[A-Za-z0-9-]{4,52}',correlation):
+        trace=hashlib.sha256(('interop-trace-v1:'+correlation).encode()).hexdigest()[:32]
+        token=_origin_trace.set((correlation,trace if int(trace,16) else '0'*31+'1','01'))
+    else:token=_origin_trace.set(None)
+    try:yield
+    finally:_origin_trace.reset(token)
+
+def outgoing_trace_headers():
+    ctx=_origin_trace.get()
+    if ctx: correlation,trace,flags=ctx
+    elif has_request_context():
+        trace=getattr(g,'interop_w3c_trace',None)
+        if not trace:return {}
+        flags=getattr(g,'interop_w3c_flags','01')
+        correlation=None
+    else:return {}
+    span=secrets.token_hex(8)
+    while not int(span,16):span=secrets.token_hex(8)
+    return {'traceparent':f'00-{trace}-{span}-{flags}',**({'X-Correlation-ID':correlation} if correlation else {})}
+
 def begin():
     g.interop_started=time.monotonic()
     g.interop_records=[]
-    candidate=request.headers.get('X-Trace-ID','')
-    try: g.interop_trace_id=str(uuid.UUID(candidate))
-    except (ValueError,AttributeError): g.interop_trace_id=str(uuid.uuid4())
+    parent=request.headers.get('traceparent','')
+    parsed=parse_traceparent(parent)
+    g.interop_trace_replaced=bool(parent and not parsed)
+    if parsed:
+        g.interop_w3c_trace,g.interop_w3c_flags=parsed
+        g.interop_trace_id=str(uuid.UUID(hex=parsed[0]))
+    else:
+        candidate=request.headers.get('X-Trace-ID','') if not parent else ''
+        try: g.interop_trace_id=str(uuid.UUID(candidate))
+        except (ValueError,AttributeError): g.interop_trace_id=str(uuid.uuid4())
+        g.interop_w3c_trace=uuid.UUID(g.interop_trace_id).hex
+        if not int(g.interop_w3c_trace,16):g.interop_w3c_trace=uuid.uuid4().hex;g.interop_trace_id=str(uuid.UUID(hex=g.interop_w3c_trace))
+        g.interop_w3c_flags='01'
 
 def trace_header():
-    return getattr(g,'interop_trace_id',None) if has_request_context() else None
+    ctx=_origin_trace.get()
+    return str(uuid.UUID(hex=ctx[1])) if ctx else getattr(g,'interop_trace_id',None) if has_request_context() else None
 
 def _numeric(v):
     return v if type(v) is int and 0<=v<=10**12 else None
@@ -88,7 +131,7 @@ def record(direction,peer,op,status,started,body=None,data=None,outcome=None,tra
     records=getattr(g,'interop_records',None)
     if records is None or len(records)>=100: return
     ref=opaque(transaction) or opaque((request.view_args or {}).get('code'))
-    records.append((g.interop_trace_id,g.request_id,direction,peer if direction=='in' else 'wisata','wisata' if direction=='in' else peer,op,status,
+    records.append((trace_header(),g.request_id,direction,peer if direction=='in' else 'wisata','wisata' if direction=='in' else peer,op,status,
         outcome or ('success' if status is not None and 200<=status<300 else 'rejected' if status is not None and 400<=status<500 else 'unavailable'),
         max(0,int((time.monotonic()-started)*1000)),ref,json.dumps(_summary(body),separators=(',',':')),json.dumps(_summary(data),separators=(',',':'))))
 

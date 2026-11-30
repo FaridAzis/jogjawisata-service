@@ -35,3 +35,21 @@ class TestInteropMonitor(unittest.TestCase):
     def test_operation_allowlist(self):
         self.assertEqual(interop_monitor.operation('POST','/holds/H-1/confirm'),'confirm')
         self.assertIsNone(interop_monitor.operation('GET','/anything'))
+
+class TestW3CTraceContext(unittest.TestCase):
+    def test_stable_root_unique_span_and_no_context_leak(self):
+        self.assertEqual(interop_monitor.outgoing_trace_headers(),{})
+        with interop_monitor.origin_trace('WIS-WJ-QA1234'):
+            a=interop_monitor.outgoing_trace_headers()
+            b=interop_monitor.outgoing_trace_headers()
+            self.assertEqual(a['X-Correlation-ID'],'WIS-WJ-QA1234')
+            self.assertEqual(interop_monitor.parse_traceparent(a['traceparent']),interop_monitor.parse_traceparent(b['traceparent']))
+            self.assertNotEqual(a['traceparent'],b['traceparent'])
+        self.assertEqual(interop_monitor.outgoing_trace_headers(),{})
+        self.assertIsNone(interop_monitor.parse_traceparent('00-'+'0'*32+'-'+'1'*16+'-01'))
+        self.assertIsNone(interop_monitor.parse_traceparent('00-'+'1'*32+'-'+'0'*16+'-01'))
+        app=Flask(__name__)
+        with app.test_request_context(headers={'traceparent':'bad'}):
+            interop_monitor.begin()
+            self.assertTrue(g.interop_trace_replaced)
+            self.assertIsNotNone(interop_monitor.parse_traceparent(interop_monitor.outgoing_trace_headers()['traceparent']))

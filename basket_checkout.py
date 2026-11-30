@@ -13,6 +13,8 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 import addons
+import interop_monitor
+from functools import wraps
 
 MAX_ITEMS = 6
 MAX_PER_PROVIDER = 3
@@ -365,6 +367,22 @@ def _pay(conn,code,owner,now):
         conn.rollback()
         raise
 
+def trace_basket(allow_new=False):
+    def decorate(fn):
+        @wraps(fn)
+        def wrapped(conn,code,*args,**kwargs):
+            row=order(conn,code)
+            ref=row['payment_reference'] if row else None
+            correlation=ref[4:] if ref and ref.startswith('PAY-WIS-') else None
+            if not row and allow_new and os.getenv('INTEROP_CORRELATION_ENABLED','')=='true':
+                try:correlation=correlation_id(code)
+                except ValueError:pass
+            with interop_monitor.origin_trace(correlation):
+                return fn(conn,code,*args,**kwargs)
+        return wrapped
+    return decorate
+
+@trace_basket(allow_new=True)
 def checkout(conn,code,requests,method,customer,now):
     owner,error=_prepare(conn,code,requests,method,customer,now())
     if not owner:
@@ -447,6 +465,7 @@ def checkout(conn,code,requests,method,customer,now):
     _finish(conn,code,owner,state,now())
     return result(conn,code),None
 
+@trace_basket()
 def reconcile(conn,code,now):
     """GET-only recovery for both paid and unpaid orders, including stale owners.
 
@@ -486,6 +505,7 @@ def reconcile(conn,code,now):
     return result(conn,code)
 
 
+@trace_basket()
 def refund_unfulfilled(conn,code,requested,now):
     """Local simulated refund of unallocated, authoritatively terminal unpaid lines.
     Never cancels a confirmed service or claims a remote refund. All requested new
@@ -559,6 +579,7 @@ def _cancel_amount(d,total):
     expected='refunded' if amount==total else 'partially_refunded' if amount>0 else 'paid'
     return (amount,state) if state==expected else None
 
+@trace_basket()
 def cancel_confirmed_addons(conn,code,requested,now):
     """Cancel selected paid add-ons only; primary ticket remains unchanged.
     Persist the same request key before network I/O; never infer refunds from price.
@@ -631,6 +652,7 @@ def cancel_confirmed_addons(conn,code,requested,now):
     return result(conn,code),None
 
 
+@trace_basket()
 def cancel_whole_basket(conn,code,now,refund_policy):
     """Customer-requested full basket cancellation; provider rules determine refunds.
     Never void the primary ticket before every paid add-on is authoritatively cancelled.
