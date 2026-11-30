@@ -741,3 +741,26 @@ class TestConfirmedAddonCancellation(unittest.TestCase):
         line={'state':'CONFIRM_UNKNOWN','paymentState':'unknown','settlementState':'pending'}
         self.assertIsNone(basket_checkout.canonical_line(line,None,None)['reservationState'])
         self.assertIsNone(basket_checkout.canonical_line(line,None,None)['paymentState'])
+
+
+class TestScheduledBasketRecovery(unittest.TestCase):
+    def test_durable_deadline_auto_refund_and_no_duplicate(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        basket_checkout.install(c)
+        code='RECOVERY-QA';iid='c'*32
+        c.execute("INSERT INTO basket_orders VALUES(?,'fp','PREPARING','unpaid','PAY-QA','simulated',100,400,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRM_UNKNOWN','H-1',300,NULL,NULL,'unpaid',NULL)",(code,iid))
+        c.execute("UPDATE basket_orders SET state='UNKNOWN',payment_state='paid' WHERE booking_code=?",(code,));c.commit()
+        j=c.execute('SELECT * FROM basket_recovery').fetchone()
+        self.assertEqual(j['deadline_ms']-j['started_ms'],1800000);self.assertEqual(j['next_attempt_ms']-j['started_ms'],120000)
+        d={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,iid),'offerId':'offer','reservationState':'expired','paymentState':'unpaid','totalPrice':300}
+        now=lambda:'2026-11-30'
+        with mock.patch.dict(os.environ,{'BASKET_RECOVERY_ENABLED':'true','BOOKING_EVENT_SCOPE':'staging'}),mock.patch.object(addons,'_call',return_value=d) as provider:
+            self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['next_attempt_ms']-1)['processed'],0)
+            self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['next_attempt_ms'])['processed'],1)
+            self.assertEqual(c.execute('SELECT state FROM basket_recovery').fetchone()[0],'done')
+            self.assertEqual(c.execute('SELECT amount FROM basket_refunds').fetchone()[0],300)
+            self.assertTrue(all(x.args[1]=='GET' for x in provider.call_args_list))
+            count=provider.call_count
+            self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['deadline_ms'])['processed'],0)
+            self.assertEqual(provider.call_count,count)

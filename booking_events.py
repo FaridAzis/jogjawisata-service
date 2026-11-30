@@ -219,7 +219,13 @@ def register(blueprint, database, staff_authorized=lambda: False):
         header=request.headers.get('Authorization','')
         if not 32<=len(secret)<=256 or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode()):
             return jsonify(code='UNAUTHORIZED',message='Cron credential required'),401
-        return jsonify(scheduled_sync(database()))
+        conn=database()
+        response=scheduled_sync(conn)
+        # The separately authenticated cron is the only automatic recovery entry.
+        import basket_checkout
+        recovery=basket_checkout.scheduled_recovery(conn,lambda:datetime.now().isoformat(timespec='seconds'))
+        if recovery['status']!='disabled':response['recovery']=recovery
+        return jsonify(response)
 
     @blueprint.post('/admin/catalog-events/sync')
     def catalog_event_sync():

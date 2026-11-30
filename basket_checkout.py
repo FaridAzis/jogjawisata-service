@@ -52,6 +52,20 @@ SCHEMA = (
         refund_amount INTEGER CHECK(refund_amount IS NULL OR refund_amount>=0),
         payment_state TEXT, error_code TEXT
     )""",
+    """CREATE TABLE IF NOT EXISTS basket_recovery (
+        booking_code TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, deadline_ms INTEGER NOT NULL,
+        next_attempt_ms INTEGER NOT NULL, lease_id TEXT, lease_until_ms INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending'
+        CHECK(state IN ('pending','done','manual_required'))
+    )""",
+    """CREATE INDEX IF NOT EXISTS basket_recovery_due ON basket_recovery(state,next_attempt_ms)""",
+    """CREATE TRIGGER IF NOT EXISTS basket_recovery_start_v1 AFTER UPDATE OF payment_state ON basket_orders
+        WHEN OLD.payment_state='unpaid' AND NEW.payment_state='paid' BEGIN
+        INSERT INTO basket_recovery(booking_code,started_ms,deadline_ms,next_attempt_ms)
+        SELECT NEW.booking_code,at,at+1800000,at+120000
+        FROM (SELECT CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) AS at)
+        WHERE 1 ON CONFLICT(booking_code) DO NOTHING;
+    END""",
 )
 
 def install(conn):
@@ -667,3 +681,58 @@ def canonical_line(line,cancellation,refund):
         'settlementState':line['settlementState'] if line['settlementState'] in ('allocated','reversed') else None,
         'cancellationState':'done' if cancellation and cancellation['state']=='done' else 'rejected' if cancellation and cancellation['state']=='rejected' else 'requested' if requested else 'none',
         'refundState':'done' if refund or line.get('refundAmount',0)>0 else 'pending' if unresolved else 'none'}
+
+
+def scheduled_recovery(conn,now,*,clock=None):
+    """Opt-in PM recovery; no new hold, confirmation or payment is dispatched.
+    Only new paid baskets have a deadline; historic rows require manual review.
+    """
+    if os.getenv('BASKET_RECOVERY_ENABLED','')!='true' or os.getenv('BOOKING_EVENT_SCOPE','') not in ('staging','production'):
+        return {'status':'disabled'}
+    clock=clock or (lambda:int(time.time()*1000))
+    at=clock()
+    try:
+        conn.execute("""UPDATE basket_recovery SET state='done',lease_id=NULL
+            WHERE state='pending' AND lease_until_ms<=? AND EXISTS(SELECT 1 FROM basket_orders o
+            WHERE o.booking_code=basket_recovery.booking_code AND o.state='CONFIRMED' AND o.owner IS NULL)""",(at,))
+        conn.execute("UPDATE basket_recovery SET state='manual_required',lease_id=NULL WHERE state='pending' AND deadline_ms<=? AND lease_until_ms<=?",(at,at))
+        jobs=conn.execute("""SELECT booking_code FROM basket_recovery WHERE state='pending'
+            AND next_attempt_ms<=? AND deadline_ms>? AND lease_until_ms<=? ORDER BY next_attempt_ms LIMIT 3""",(at,at,at)).fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        return {'status':'unavailable'}
+    processed=0
+    for job in jobs:
+        code=job['booking_code'];at=clock();lease=secrets.token_hex(16)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            changed=conn.execute("""UPDATE basket_recovery SET lease_id=?,lease_until_ms=?,attempts=attempts+1
+                WHERE booking_code=? AND state='pending' AND next_attempt_ms<=? AND deadline_ms>? AND lease_until_ms<=?""",
+                (lease,at+120000,code,at,at,at))
+            claim=conn.execute("SELECT * FROM basket_recovery WHERE booking_code=? AND lease_id=?",(code,lease)).fetchone()
+            conn.commit()
+            if changed.rowcount!=1 or not claim:continue
+        except Exception:
+            conn.rollback();continue
+        processed+=1;done=False
+        try:
+            view=reconcile(conn,code,now)
+            for line in view.get('addons',[]):
+                if clock()>=claim['deadline_ms']:break
+                if line.get('refundEligible'):
+                    try:view,_=refund_unfulfilled(conn,code,[line['itemId']],now)
+                    except Exception:conn.rollback()
+            done=bool(view.get('order')) and not view['order']['processing'] and all(
+                x['state']=='CONFIRMED' or (x['state']=='CONFIRM_FAILED' and x.get('refundState')=='refunded')
+                for x in view['addons'])
+        except Exception:
+            conn.rollback()
+        try:
+            end=clock()
+            conn.execute("""UPDATE basket_recovery SET state=?,next_attempt_ms=?,lease_id=NULL,lease_until_ms=0
+                WHERE booking_code=? AND lease_id=?""",
+                ('done' if done else 'manual_required' if end>=claim['deadline_ms'] else 'pending',(at//120000+1)*120000,code,lease))
+            conn.commit()
+        except Exception:conn.rollback()
+    return {'status':'ok','processed':processed}
