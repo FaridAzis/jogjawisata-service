@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest
-      - run: python -m pytest test_api.py test_interop.py test_interop_0_2.py test_addons.py test_db_turso.py test_production_safety.py test_http_turso.py test_booking_events.py test_interop_monitor.py -q
+      - run: python -m pytest test_api.py test_interop.py test_interop_0_2.py test_addons.py test_db_turso.py test_production_safety.py test_http_turso.py test_booking_events.py test_interop_monitor.py test_review_ui.py -q
         env:
           PARTNER_KEYS: "hotel:hotel-ci-key-0123456789abcdef,transport:transport-ci-key-0123456789"
           INTEROP_OFFER_SIGNING_KEY: "ci-signing-key-for-github-actions-lokal-only"
