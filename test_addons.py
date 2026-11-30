@@ -809,6 +809,36 @@ class TestConfirmedAddonCancellation(unittest.TestCase):
             self.assertEqual(replay,out);self.assertEqual(len(posts),1)
 
 
+    def test_whole_partial_basket_requires_refund_before_cancel(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        c.execute("CREATE TABLE bookings(code TEXT PRIMARY KEY,status TEXT,source TEXT,total INTEGER,refund_amount INTEGER,refund_reason TEXT,updated_at TEXT)")
+        basket_checkout.install(c)
+        code='WIS-PARTIAL';failed='a'*32;confirmed='b'*32
+        c.execute("INSERT INTO bookings VALUES(?,'PAID','web',100,0,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_orders VALUES(?,'fp','PARTIAL','paid','PAY-QA','simulated',100,450,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRMED','H-1',300,NULL,'{\"code\":\"V-1\"}','paid',NULL)",(code,confirmed))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'transport','offer2',50,'CONFIRM_FAILED','H-2',50,NULL,NULL,'unpaid',NULL)",(code,failed))
+        c.commit()
+        d={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,confirmed),'offerId':'offer','currency':'IDR','simulation':True,'totalPrice':300,'reservationState':'reserved','paymentState':'paid','payment':{'method':'simulated','reference':'PAY-QA','amount':300},'voucher':{'code':'V-1'}}
+        posts=[]
+        def call(provider,method,path,key=None,body=None):
+            if path=='/capabilities':return {'provider':'hotel','contract':'0.2.0','durableStorage':True,'cancelSupported':True}
+            if method=='GET':return dict(d)
+            posts.append(key);d.update(reservationState='cancelled',paymentState='partially_refunded',refundAmount=150)
+            return {'reservationState':'cancelled','paymentState':'partially_refunded','refundAmount':150}
+        now=lambda:'2026-11-30'
+        policy=lambda ticket,order:50 if ticket['status']=='PAID' else None
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'true'}),mock.patch.object(addons,'_call',side_effect=call):
+            _,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertEqual(error,'CANCEL_NOT_READY');self.assertEqual(posts,[])
+            c.execute("INSERT INTO basket_refunds(booking_code,item_id,amount,refund_reference,verified_state,created_at) VALUES(?,?,50,'REF-FAILED','expired','now')",(code,failed));c.commit()
+            done,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertIsNone(error);self.assertEqual(done['status'],'CANCELLED')
+            self.assertEqual(done['order']['refundedTotal'],250);self.assertEqual(done['order']['pendingAllocation'],0)
+            self.assertEqual(len(posts),1)
+            self.assertEqual(basket_checkout.cancel_whole_basket(c,code,now,policy)[0],done)
+            self.assertEqual(len(posts),1)
+
     def test_canonical_unknown_is_not_success(self):
         self.assertEqual(basket_checkout.canonical_order_status('PARTIAL',[{'state':'CONFIRM_UNKNOWN'}]),'pending_confirmation')
         self.assertEqual(basket_checkout.canonical_order_status('PARTIAL',[{'state':'CONFIRM_FAILED'}]),'partially_fulfilled')
