@@ -119,6 +119,26 @@ def register(blueprint, database, staff_authorized=lambda: False):
                 raise ValueError()
         except (TypeError, ValueError):
             return jsonify(code='INVALID_CURSOR', message='Invalid event cursor or page size'), 400
+        canonical=os.getenv('BOOKING_EVENT_CANONICAL_ENABLED','')=='true'
+        base=1000000000000
+        if not canonical and after>=base:
+            return jsonify(code='INTEROP_NOT_CONFIGURED',message='Canonical feed is disabled'),503
+        if canonical:
+            try:
+                conn=database()
+                if conn.execute('SELECT COALESCE(MAX(sequence),0) FROM booking_event_outbox').fetchone()[0]>=base:
+                    raise ValueError('Legacy cursor band exhausted')
+                rows=conn.execute('SELECT * FROM canonical_booking_event_outbox WHERE sequence>? ORDER BY sequence LIMIT ?',(max(0,after-base),limit+1)).fetchall()
+                if any(r['sequence']+base>9007199254740991 for r in rows): raise ValueError('Cursor exhausted')
+                events=[{'eventId':'wisata:'+str(base+r['sequence']),'sequence':base+r['sequence'],'provider':'wisata',
+                    'type':r['event_type'],'schemaVersion':'1','resourceId':r['resource_id'],'visitDate':r['visit_date'],
+                    'endDate':r['end_date'],'quantity':r['quantity'],'status':r['status'],'previousStatus':r['previous_status'],
+                    'previousDate':r['previous_date'],'paymentState':r['payment_state'],'occurredAt':r['occurred_at']} for r in rows[:limit]]
+                response=jsonify(events=events,nextCursor=events[-1]['sequence'] if events else after,hasMore=len(rows)>limit)
+                response.headers['Cache-Control']='no-store'
+                return response
+            except Exception:
+                return jsonify(code='INTEROP_NOT_CONFIGURED',message='Canonical event journal unavailable'),503
         rows = database().execute(
             "SELECT * FROM booking_event_outbox WHERE sequence>? ORDER BY sequence LIMIT ?",
             (after, limit + 1)).fetchall()

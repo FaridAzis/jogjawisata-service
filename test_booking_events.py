@@ -313,3 +313,29 @@ class TestCanonicalBookingJournal(unittest.TestCase):
         self.assertEqual(states()[4:],[('released','awaiting_payment','unpaid'),('expired','awaiting_payment','unpaid'),
           ('reserved','awaiting_payment','not_applicable'),('reserved','awaiting_payment','paid'),
           ('cancelled','reserved','partially_refunded'),('cancelled','reserved','not_applicable')])
+
+    def test_canonical_feed_cursor_band_and_legacy_rollback_guard(self):
+        c=sqlite3.connect(':memory:')
+        c.row_factory=sqlite3.Row
+        self.addCleanup(c.close)
+        c.execute("""CREATE TABLE bookings(code TEXT PRIMARY KEY,destination_id INTEGER,visit_date TEXT,qty INTEGER,
+            status TEXT,source TEXT,paid_at TEXT,payment_reference TEXT,refund_amount INTEGER,total INTEGER,
+            expires_at TEXT,updated_at TEXT)""")
+        import interop
+        interop.install_cancel(c)
+        booking_events.install(c)
+        booking_events.install_canonical(c)
+        c.execute("INSERT INTO bookings VALUES('x',12,'2027-01-01',1,'PENDING','web',NULL,NULL,0,100,'2026-12-01','2026-11-30')")
+        app=Flask(__name__);bp=Blueprint('canonical_events',__name__)
+        booking_events.register(bp,lambda:c);app.register_blueprint(bp,url_prefix='/api/v1')
+        token='local-canonical-event-test-credential-123456789'
+        client=app.test_client()
+        def feed(after):return client.get('/api/v1/interop/booking-events?after='+str(after),headers={'Authorization':'Bearer '+token})
+        with patch.dict(os.environ,{'BOOKING_EVENT_FEED_KEYS':'hotel:'+token,'BOOKING_EVENT_CANONICAL_ENABLED':'true'}):
+            page=feed(1).json
+            self.assertEqual(page['events'][0]['schemaVersion'],'1')
+            self.assertEqual(page['nextCursor'],1000000000001)
+            self.assertEqual(feed(page['nextCursor']).json['events'],[])
+        with patch.dict(os.environ,{'BOOKING_EVENT_FEED_KEYS':'hotel:'+token,'BOOKING_EVENT_CANONICAL_ENABLED':'false'}):
+            self.assertEqual(feed(1000000000001).status_code,503)
+            self.assertEqual(feed(0).json['events'][0]['status'],'PENDING')
