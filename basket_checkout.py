@@ -626,6 +626,11 @@ def _cancel_amount(d,total):
     expected='refunded' if amount==total else 'partially_refunded' if amount>0 else 'paid'
     return (amount,state) if state==expected else None
 
+def cancellation_eligible(conn,code,row,lines):
+    if not row or row['state'] not in ('CONFIRMED','PARTIAL') or row['payment_state']!='paid' or row['owner']:return False
+    recorded=refunds(conn,code)
+    return all((i['state']=='CONFIRMED' and i['payment_state']=='paid' and i['hold_id']) or (i['state']=='CONFIRM_FAILED' and i['payment_state']=='unpaid' and recorded.get(i['item_id'],{}).get('amount')==i['expected_total']) for i in lines)
+
 @trace_basket()
 def cancel_confirmed_addons(conn,code,requested,now):
     """Cancel selected paid add-ons only; primary ticket remains unchanged.
@@ -636,7 +641,7 @@ def cancel_confirmed_addons(conn,code,requested,now):
         return result(conn,code),'CANCEL_DISABLED'
     row=order(conn,code)
     by_id={i['item_id']:i for i in items(conn,code)}
-    if (not row or row['payment_state']!='paid' or row['state']!='CONFIRMED' or row['owner']
+    if (not cancellation_eligible(conn,code,row,list(by_id.values()))
         or any(i not in by_id or by_id[i]['state']!='CONFIRMED' or by_id[i]['payment_state']!='paid'
                or not by_id[i]['hold_id'] for i in requested)):
         return result(conn,code),'CANCEL_NOT_READY'
@@ -649,7 +654,7 @@ def cancel_confirmed_addons(conn,code,requested,now):
         conn.execute('BEGIN IMMEDIATE')
         try:
             current=order(conn,code)
-            if not current or current['state']!='CONFIRMED' or current['owner'] or current['payment_state']!='paid':
+            if not cancellation_eligible(conn,code,current,items(conn,code)):
                 conn.rollback();return result(conn,code),'CANCEL_NOT_READY'
             conn.execute("""INSERT INTO basket_cancellations(booking_code,item_id,cancel_key,reference,state)
                 VALUES(?,?,?,?,'requested') ON CONFLICT(booking_code,item_id) DO NOTHING""",(code,iid,key,reference))
@@ -671,6 +676,7 @@ def cancel_confirmed_addons(conn,code,requested,now):
                 conn.rollback();raise ClaimLost('cancellation claim lost')
             conn.commit()
         path='/holds/'+item['hold_id']
+        armed=bool(journal['armed'])
         try:
             cap=addons._call(item['provider'],'GET','/capabilities')
             if cap.get('provider')!=item['provider'] or cap.get('contract') not in ('0.2.0','0.3.0') or cap.get('durableStorage') is not True:
@@ -684,16 +690,17 @@ def cancel_confirmed_addons(conn,code,requested,now):
                     save('manual_required','PAYMENT_PROOF_REQUIRED');continue
             # Stable key and reference even when a previous request timed out.
             save('pending_confirmation',arm=True)
+            armed=True
             response=addons._call(item['provider'],'POST',path+'/cancel',key=journal['cancel_key'],
                 body={'reason':'customer_request','refund':{'method':'simulated','reference':journal['reference']}})
             proof=_cancel_amount(response,item['expected_total'])
             verified=addons._call(item['provider'],'GET',path)
-            if proof is None or not _cancel_identity(verified,item,code) or _cancel_amount(verified,item['expected_total'])!=proof:
+            if proof is None or not _cancel_identity(verified,item,code) or _cancel_amount(verified,item['expected_total'])!=proof or not isinstance(verified.get('payment'),dict) or verified['payment'].get('method')!='simulated' or verified['payment'].get('reference')!=row['payment_reference'] or type(verified['payment'].get('amount')) is not int or verified['payment']['amount']!=item['expected_total']:
                 raise addons.Unknown('cancellation proof unavailable')
             save('done',proof=proof)
         except addons.Rejected as e:
             # Even a definitive refusal after dispatch is not proof the earlier request did not succeed.
-            save('pending_confirmation' if journal['armed'] or e.code!='CANCEL_NOT_ALLOWED' else 'rejected',e.code)
+            save('pending_confirmation' if armed or e.code!='CANCEL_NOT_ALLOWED' else 'rejected',e.code)
         except addons.Unknown:
             save('pending_confirmation','OUTCOME_UNKNOWN')
     return result(conn,code),None
@@ -714,7 +721,7 @@ def cancel_whole_basket(conn,code,now,refund_policy):
             conn.rollback();return result(conn,code),None
         ticket=conn.execute('SELECT * FROM bookings WHERE code=?',(code,)).fetchone()
         lines=items(conn,code)
-        if not row or row['state']!='CONFIRMED' or row['owner'] or row['payment_state']!='paid' or not lines or any(i['state']!='CONFIRMED' or i['payment_state']!='paid' or not i['hold_id'] for i in lines):
+        if not cancellation_eligible(conn,code,row,lines):
             conn.rollback();return result(conn,code),'CANCEL_NOT_READY'
         amount=refund_policy(ticket,row) if ticket else None
         if amount is None or type(amount) is not int or not 0<=amount<=row['ticket_total']:
@@ -725,20 +732,22 @@ def cancel_whole_basket(conn,code,now,refund_policy):
         conn.commit()
     except Exception:
         conn.rollback();raise
-    _,error=cancel_confirmed_addons(conn,code,[i['item_id'] for i in lines],now)
-    if error:return result(conn,code),error
+    confirmed=[i for i in lines if i['state']=='CONFIRMED']
+    if confirmed:
+        _,error=cancel_confirmed_addons(conn,code,[i['item_id'] for i in confirmed],now)
+        if error:return result(conn,code),error
     conn.execute('BEGIN IMMEDIATE')
     try:
         primary=conn.execute('SELECT * FROM basket_primary_cancellations WHERE booking_code=?',(code,)).fetchone()
         if primary['state']=='done':
             conn.rollback();return result(conn,code),None
         evidence=cancellations(conn,code)
-        if any(evidence.get(i['item_id'],{}).get('state')!='done' for i in lines):
+        if any(evidence.get(i['item_id'],{}).get('state')!='done' for i in confirmed):
             conn.rollback();return result(conn,code),'ADDON_CANCEL_INCOMPLETE'
         ticket=conn.execute('SELECT * FROM bookings WHERE code=?',(code,)).fetchone()
         current=order(conn,code)
         amount=refund_policy(ticket,current) if ticket and current else None
-        if amount is None or type(amount) is not int or not 0<=amount<=current['ticket_total'] or current['owner'] or current['state']!='CONFIRMED':
+        if amount is None or type(amount) is not int or not 0<=amount<=current['ticket_total'] or not cancellation_eligible(conn,code,current,items(conn,code)):
             conn.execute("UPDATE basket_primary_cancellations SET state='manual_required',error_code='PRIMARY_POLICY_CHANGED' WHERE booking_code=?",(code,))
             conn.commit();return result(conn,code),'PRIMARY_CANCEL_NOT_ALLOWED'
         state='refunded' if amount==current['ticket_total'] else 'partially_refunded' if amount else 'paid'
