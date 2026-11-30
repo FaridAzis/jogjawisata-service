@@ -146,6 +146,25 @@ class AddonCheckout(unittest.TestCase):
         order = [c[2].split('/')[-1] if c[2] != '/holds' else 'hold' for c in self.fake.calls if c[1] == 'POST']
         self.assertEqual(order, ['hold', 'hold', 'confirm', 'confirm'])
 
+    def test_canonical_correlation_and_keys_replay_without_new_payment(self):
+        code=self.booking()
+        with mock.patch.dict(os.environ,{'INTEROP_CORRELATION_ENABLED':'true'}):
+            first=self.checkout(code)
+        self.assertEqual(first.status_code,200,first.get_data(as_text=True))
+        data=first.json
+        correlation='WIS-'+code
+        self.assertEqual(data['order']['correlationId'],correlation)
+        self.assertEqual(data['order']['paymentReference'],'PAY-'+correlation)
+        holds=[x for x in self.fake.calls if x[2]=='/holds']
+        self.assertEqual([x[4]['externalRef'] for x in holds],[correlation+'-L1',correlation+'-L2'])
+        self.assertEqual([x[3] for x in holds],[correlation+'-L1-HOLD',correlation+'-L2-HOLD'])
+        self.assertEqual([x[3] for x in self.fake.calls if x[2].endswith('/confirm')],[correlation+'-L1-CONF',correlation+'-L2-CONF'])
+        count=len(self.fake.calls)
+        with mock.patch.dict(os.environ,{'INTEROP_CORRELATION_ENABLED':'false'}):
+            replay=self.checkout(code)
+        self.assertEqual(replay.json['order'],data['order'])
+        self.assertEqual(len(self.fake.calls),count)
+
     def test_02_replay_sends_nothing(self):
         code = self.booking()
         self.checkout(code)

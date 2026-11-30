@@ -900,7 +900,7 @@ def refund_unfulfilled_addons(code):
     if not can_modify_booking(r): return err('Akses ditolak',403)
     b=request.get_json(silent=True)
     requested=b.get('itemIds') if isinstance(b,dict) else None
-    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not isinstance(i,str) or not re.fullmatch(r'[0-9a-f]{32}',i) for i in requested) or len(set(requested))!=len(requested) or b.get('consent') is not True:
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not basket_checkout.valid_item_id(i) for i in requested) or len(set(requested))!=len(requested) or b.get('consent') is not True:
         return err('Pilih layanan gagal dan konfirmasi refund simulasi',400,'INVALID_REFUND_REQUEST')
     out,error=basket_checkout.refund_unfulfilled(db(),code,requested,now_iso)
     if error: return jsonify({**out,'code':error,'message':'Refund belum dapat dicatat. Status gagal dan belum dibayar harus diverifikasi oleh provider.'}),409
@@ -914,7 +914,7 @@ def cancel_confirmed_addons(code):
     if (r['source'] or 'web')!='web': return err('Pesanan partner dikelola origin',409)
     body=request.get_json(silent=True)
     requested=body.get('itemIds') if isinstance(body,dict) else None
-    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not isinstance(i,str) or not re.fullmatch(r'[0-9a-f]{32}',i) for i in requested) or len(set(requested))!=len(requested) or body.get('consent') is not True:
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not basket_checkout.valid_item_id(i) for i in requested) or len(set(requested))!=len(requested) or body.get('consent') is not True:
         return err('Pilih layanan dan konfirmasi pembatalan simulasi',400,'INVALID_CANCEL_REQUEST')
     out,error=basket_checkout.cancel_confirmed_addons(db(),code,requested,now_iso)
     if error: return jsonify({**out,'code':error}),409

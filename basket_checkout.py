@@ -9,6 +9,7 @@ import hashlib
 import json
 import secrets
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 import addons
@@ -94,11 +95,25 @@ def safe_to_cancel(conn,code):
 def _id(provider,offer):
     return _hash(provider,offer)[:32]
 
+def correlation_id(code):
+    value='WIS-'+code
+    if not re.fullmatch(r'[A-Za-z0-9-]{8,56}',value):
+        raise ValueError('INVALID_CORRELATION_ID')
+    return value
+
+def canonical_line_id(item):
+    return isinstance(item,str) and re.fullmatch(r'WIS-[A-Za-z0-9-]{4,52}-L[1-9]',item) is not None
+
+def valid_item_id(item):
+    return isinstance(item,str) and (canonical_line_id(item) or re.fullmatch(r'[0-9a-f]{32}',item) is not None)
+
 def _key(action,code,item):
+    if canonical_line_id(item):
+        return item+'-'+{'hold':'HOLD','confirm':'CONF','release':'REL','cancel':'CANC'}[action]
     return 'WB-'+_hash(action,code,item)[:40]
 
 def _ref(code,item):
-    return 'WB-'+_hash(code,item)[:48]
+    return item if canonical_line_id(item) else 'WB-'+_hash(code,item)[:48]
 
 def _public_item(row):
     paid=row['payment_state']=='paid'
@@ -156,7 +171,7 @@ def result(conn,code):
         'settlementState':'reversed' if reversed_total else 'allocated' if row['payment_state']=='paid' and row['total']==allocated+refunded else None,
         'cancellationState':'done' if primary and primary['state']=='done' else 'requested' if primary or any(x['state'] not in ('done','rejected') for x in cancelled.values()) else 'done' if any(x['state']=='done' for x in cancelled.values()) else 'rejected' if cancelled else 'none',
         'refundState':'pending' if status=='CANCEL_PENDING' else 'done' if refunded else 'none'}
-    return {'status':status,'orderStatus':order_status,'order':{'orderId':code,'currency':'IDR','simulation':True,'canonical':canonical,
+    return {'status':status,'orderStatus':order_status,'order':{'orderId':code,'currency':'IDR','simulation':True,'canonical':canonical,**({'correlationId':row['payment_reference'][4:]} if row['payment_reference'].startswith('PAY-WIS-') else {}),
         'paymentState':row['payment_state'],'paymentReference':row['payment_reference'] if row['payment_state']=='paid' else None,
         'ticketTotal':row['ticket_total'],'totalPrice':row['total'],
         'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated-refunded if row['payment_state']=='paid' else 0,
@@ -248,11 +263,17 @@ def _prepare(conn,code,requests,method,customer,now):
             conn.rollback()
             return None,'TICKET_NOT_PENDING'
         total=ticket['total']+sum(x['expectedTotalPrice'] for x in canonical)
+        correlation=None
+        if os.getenv('INTEROP_CORRELATION_ENABLED','')=='true':
+            try:correlation=correlation_id(code)
+            except ValueError:
+                conn.rollback()
+                return None,'INVALID_CORRELATION_ID'
         conn.execute("""INSERT INTO basket_orders(booking_code,fingerprint,state,payment_reference,payment_method,ticket_total,total,owner,updated_at)
-                        VALUES(?,?,'PREPARING',?,?,?,?,?,?)""",(code,fingerprint,'PAY_'+_hash(code)[:32],method,ticket['total'],total,owner,now))
-        for rq in canonical:
+                        VALUES(?,?,'PREPARING',?,?,?,?,?,?)""",(code,fingerprint,'PAY-'+correlation if correlation else 'PAY_'+_hash(code)[:32],method,ticket['total'],total,owner,now))
+        for index,rq in enumerate(canonical,1):
             conn.execute("""INSERT INTO basket_items(booking_code,item_id,provider,offer_id,expected_total,state)
-                            VALUES(?,?,?,?,?,'NOT_STARTED')""",(code,_id(rq['provider'],rq['offerId']),rq['provider'],rq['offerId'],rq['expectedTotalPrice']))
+                            VALUES(?,?,?,?,?,'NOT_STARTED')""",(code,f'{correlation}-L{index}' if correlation else _id(rq['provider'],rq['offerId']),rq['provider'],rq['offerId'],rq['expectedTotalPrice']))
         conn.commit()
         return owner,None
     except Exception:
