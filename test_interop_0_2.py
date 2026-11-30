@@ -1,6 +1,13 @@
 """Contract 0.2 provider tests for Wisata Jogja. Run: python -m unittest test_interop_0_2 -v"""
 import os, tempfile, unittest, uuid, sqlite3
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from threading import Barrier, Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from werkzeug.serving import make_server
 
 _tmp = tempfile.mkdtemp()
 os.environ['DB_PATH'] = os.path.join(_tmp, 'wisata_interop_test.db')
@@ -168,6 +175,61 @@ class Wisata02(unittest.TestCase):
             conn = sqlite3.connect(os.environ['DB_PATH'])
             conn.execute('UPDATE destinations SET daily_quota=? WHERE id=(SELECT MIN(id) FROM destinations)', (orig_quota,))
             conn.commit(); conn.close()
+
+    def test_thirty_http_holds_compete_for_last_ticket(self):
+        workers = 30
+        with sqlite3.connect(self.db_path) as conn:
+            destination_id = conn.execute(
+                "INSERT INTO destinations(region,name,price,price_weekend,daily_quota) "
+                "VALUES ('kabupaten-sleman','QA last ticket',10000,10000,1)"
+            ).lastrowid
+
+        def available():
+            response = offers(limit=100, regionId="diy:kabupaten-sleman")
+            self.assertEqual(response.status_code, 200)
+            return next((offer for offer in response.json["offers"]
+                         if offer["resourceId"] == str(destination_id)), None)
+
+        offer = available()
+        self.assertIsNotNone(offer)
+        self.assertEqual(offer["remaining"], 1)
+        barrier = Barrier(workers, timeout=20)
+        with make_server("127.0.0.1", 0, wisata.app, threaded=True) as server:
+            serving = Thread(target=server.serve_forever)
+            serving.start()
+            endpoint = f"http://127.0.0.1:{server.server_port}{P}/holds"
+
+            def request_hold(index):
+                payload = {"offerId": offer["offerId"], "externalRef": f"RACE-{index}",
+                           "consent": True, "customer": {"name": "Race QA", "email": "qa@example.test"}}
+                request = Request(endpoint, data=json.dumps(payload).encode(), headers={
+                    **H, "Idempotency-Key": key(), "Content-Type": "application/json"})
+                barrier.wait()
+                try:
+                    with urlopen(request, timeout=30) as response:
+                        return response.status, json.load(response)
+                except HTTPError as error:
+                    with error:
+                        return error.code, json.load(error)
+
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    results = list(pool.map(request_hold, range(workers)))
+            finally:
+                server.shutdown()
+                serving.join()
+
+        winners = [body for status, body in results if status == 201]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual([(status, body.get("code")) for status, body in results if status != 201],
+                         [(409, "NOT_AVAILABLE")] * (workers - 1))
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute("SELECT code, status, qty FROM bookings WHERE destination_id=? AND visit_date=?",
+                                (destination_id, DAY)).fetchall()
+        self.assertEqual(rows, [(winners[0]["holdId"], "PENDING", 1)])
+        self.assertIsNone(available())
+        self.assertEqual(act(winners[0]["holdId"], "release").status_code, 200)
+        self.assertEqual(available()["remaining"], 1)
 
     def test_06b_simulated_payment_on_confirm(self):
         self.assertTrue(C.get(P + '/capabilities', headers=H).json['paymentSupported'])
