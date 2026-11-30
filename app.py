@@ -1,5 +1,5 @@
 """Wisata Jogja - Backend REST API (Flask + SQLite). Jalankan: python app.py"""
-import hashlib, hmac, json, os, random, re, sqlite3, string, time, uuid
+import hashlib, hmac, json, os, random, re, sqlite3, string, threading, time, uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import webhooks
@@ -16,6 +16,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 # ── Konfigurasi ────────────────────────────────────────────────────────────────
 IS_VERCEL = bool(os.environ.get('VERCEL'))
+STAGING_RUNTIME = IS_VERCEL and os.getenv('WISATA_STAGING_ONLY') == 'true'
 ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '' if IS_VERCEL else 'admin123')
 DB = os.getenv('DB_PATH', '/tmp/wisata.db' if IS_VERCEL else 'wisata.db')
 SECRET_KEY = os.getenv('SECRET_KEY', '')
@@ -207,7 +208,7 @@ def handle_cors_and_request_id(response):
     response.headers['X-Trace-ID'] = interop_monitor.trace_header() or req_id
     if re.match(r'^/api(?:/v1)?/interop/',request.path):
         interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner(),db)
-    if (getattr(g,'interop_records',[]) or getattr(g,'canonical_logs',[])) and (not IS_VERCEL or db_turso.is_durable()):
+    if (getattr(g,'interop_records',[]) or getattr(g,'canonical_logs',[])) and (not STAGING_RUNTIME or _staging_initialized) and (not IS_VERCEL or db_turso.is_durable()):
         interop_monitor.flush(lambda: db_turso.connect(DB))
     
     cors_env = os.environ.get('CORS_ORIGINS', '').strip()
@@ -429,6 +430,7 @@ def health():
         "status": "ok",
         "service": "wisata",
         "version": "1.0.0",
+        **({"scope":"process_liveness","databaseInitialized":_staging_initialized} if STAGING_RUNTIME else {}),
         "time": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     })
 
@@ -1521,11 +1523,47 @@ interop.attach(api_bp, dict(db=db, current_partner=current_partner, check_partne
 
 @api_bp.get('/readiness')
 def readiness():
-    durable = db_turso.is_durable()
+    durable = (not STAGING_RUNTIME or _ensure_staging_database()) and db_turso.is_durable()
     configured = bool(parse_partner_keys().get('hotel')) and len(os.getenv('INTEROP_OFFER_SIGNING_KEY', '')) >= 32
     ready = bool(durable and configured)
     return jsonify(service='wisata', contract='0.2.0', durableStorage=durable,
                    hotelPartnerConfigured=configured, ready=ready, simulation=True), 200 if ready else 503
+
+# Keep the deployed staging process alive even if the remote DB is temporarily
+# unavailable. All DB-dependent API requests fail closed until atomic init succeeds.
+_staging_init_lock = threading.Lock()
+_staging_initialized = False
+_staging_init_retry_at = 0.0
+
+def _ensure_staging_database():
+    global _staging_initialized, _staging_init_retry_at
+    if _staging_initialized:
+        return True
+    with _staging_init_lock:
+        if _staging_initialized:
+            return True
+        if time.monotonic() < _staging_init_retry_at:
+            return False
+        try:
+            init()
+        except Exception as exc:
+            app.logger.warning('Staging initialization unavailable: %s', type(exc).__name__)
+            _staging_init_retry_at = time.monotonic() + 30
+            return False
+        _staging_initialized = True
+        return True
+
+@app.before_request
+def staging_database_gate():
+    if not STAGING_RUNTIME or not request.path.startswith('/api/'):
+        return None
+    if request.method == 'OPTIONS' or request.path in ('/api/health','/api/v1/health','/api/readiness','/api/v1/readiness'):
+        return None
+    if re.fullmatch(r'/api(?:/v1)?/interop/(?:capabilities|offers|holds(?:/[^/]+(?:/confirm|/release|/cancel)?)?)', request.path) and not current_partner():
+        return jsonify(code='UNAUTHORIZED',message='Partner token required.'), 401
+    if not _ensure_staging_database():
+        return jsonify(code='INTEROP_NOT_CONFIGURED',message='Staging database unavailable.'), 503
+    return None
 
 @app.before_request
 def production_safety():
@@ -1603,6 +1641,7 @@ def verify_vercel_target():
 verify_vercel_target()
 if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
     raise RuntimeError('Persistent database and secure session key required on Vercel')
-init()
+if not STAGING_RUNTIME:
+    init()
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5000)), debug=not IS_VERCEL)

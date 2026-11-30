@@ -64,3 +64,25 @@ class TestProductionSafety(unittest.TestCase):
                     'ADDON_HOTEL_URL':'https://jogjastay-interop-02.jogjawisata.workers.dev',
                     'ADDON_TRANSPORT_URL':'https://jogjatrans-interop-02.jogjawisata.workers.dev'}):
                     app.verify_vercel_target()
+
+
+    def test_staging_cold_start_outage_is_fail_closed_and_retriable(self):
+        with patch.object(app,'STAGING_RUNTIME',True), patch.object(app,'IS_VERCEL',True), \
+             patch.object(app,'_staging_initialized',False), patch.object(app,'_staging_init_retry_at',0.0), \
+             patch.object(app,'init',side_effect=TimeoutError) as init, \
+             patch.object(app.db_turso,'is_durable',return_value=True):
+            c=app.app.test_client()
+            self.assertEqual(c.get('/api/v1/health').status_code,200)
+            self.assertFalse(c.get('/api/v1/health').json['databaseInitialized'])
+            self.assertEqual(c.get('/api/v1/interop/capabilities').status_code,401)
+            init.assert_not_called()
+            self.assertEqual(c.get('/api/v1/readiness').status_code,503)
+            self.assertEqual(c.get('/api/v1/destinations').status_code,503)
+            self.assertEqual(c.post('/api/v1/auth/register',json={}).status_code,503)
+            init.assert_called_once()
+            init.side_effect=None
+            with patch.object(app,'_staging_init_retry_at',0.0):
+                self.assertTrue(app._ensure_staging_database())
+                self.assertTrue(app._ensure_staging_database())
+                self.assertTrue(c.get('/api/v1/health').json['databaseInitialized'])
+            self.assertEqual(init.call_count,2)
