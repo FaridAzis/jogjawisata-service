@@ -1,6 +1,8 @@
-name: Actual local providers - JogjaTrip E8 E9
+name: Actual local providers - legacy JogjaTrip E8 E9 regression
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [feat/locked-business-checkout]
   push:
     branches: [main]
     paths: ['.github/workflows/actual-provider-saga.yml']
@@ -18,13 +20,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: aedad8fa080fa5f8060a60e496ce6cd25a3e8a8c
+          ref: 0ef74c6ec777c2ffbe9d3d471e50e539f15086d6
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjatrans-service
-          ref: a6053f842e12ec10d9c3abdd346e91b30fccef53
+          ref: d3e2d885ed80a44401ecabc7b5244a55c7152c7f
           path: transport
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -53,6 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test -z "${TURSO_DATABASE_URL:-}" && test -z "${TURSO_AUTH_TOKEN:-}" && test -z "${VERCEL:-}"
           ROOT="$PWD"
           STATE=$(mktemp -d)
           PIDS=()
@@ -68,7 +71,7 @@ jobs:
           node --input-type=module <<'JS'
           import fs from 'node:fs';
           const cfg=JSON.parse(fs.readFileSync('wrangler.jsonc','utf8'));
-          delete cfg.services; delete cfg.vars;
+          delete cfg.services; delete cfg.vars; delete cfg.triggers;
           fs.writeFileSync('.wrangler-saga.jsonc',JSON.stringify(cfg));
           JS
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/schema.sql
@@ -83,7 +86,7 @@ jobs:
           npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "INTEROP_PARTNER_ITINERARY_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/transport.log" 2>&1 &
           PIDS+=($!)
           cd "$ROOT/wisata"
-          DB_PATH="$STATE/wisata.sqlite" PARTNER_KEYS="itinerary:$QA_TOKEN,hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          DB_PATH="$STATE/wisata.sqlite" INTEROP_DURABLE_STORAGE=true HOTEL_API_URL="" TRANSPORT_API_URL="" PARTNER_KEYS="itinerary:$QA_TOKEN,hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
           PIDS+=($!)
           for port in 8781 8782 8783; do
             READY=0
