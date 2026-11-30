@@ -180,12 +180,18 @@ def attach(api_bp, deps):
             'fulfillmentState': 'not_assigned',
             'expiresAt': iso_utc(r['expires_at']) if r['expires_at'] else None,
         }
+        cancellation = None
         if r['status'] in ('REFUNDED', 'CANCELLED'):
             cancellation = db().execute('SELECT payment_state,refund_amount FROM interop_cancellations WHERE hold_id=?', (r['code'],)).fetchone()
             if cancellation:
                 out['paymentState'] = cancellation['payment_state']
                 out['refundAmount'] = cancellation['refund_amount']
-        if state == 'reserved' and r['payment_reference']:
+        # Keep historical 0.2 wire unchanged while cancellation is disabled.
+        # Once the candidate feature is enabled, a reserved ticket without a
+        # receipt is not a paid reservation; the cancellation wire stays consistent.
+        if state == 'reserved' and cancel_enabled() and not r['payment_reference']:
+            out['paymentState'] = 'not_applicable'
+        if (state == 'reserved' or cancellation and cancellation['payment_state'] in ('paid','refunded','partially_refunded')) and r['payment_reference']:
             out['payment'] = {'method': 'simulated', 'reference': r['payment_reference'],
                               'amount': r['total'], 'paidAt': iso_utc(r['paid_at']) if r['paid_at'] else None}
         if state == 'reserved':

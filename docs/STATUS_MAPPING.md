@@ -17,3 +17,6 @@ Persetujuan pemetaan, pengumuman schemaVersion 1, pembatalan reservasi berbayar 
 ## Candidate runtime projection
 
 Origin responses preserve legacy fields and add orderStatus, order.canonical and addons[].canonical. Unknown reservation/payment evidence remains null; pending cancellation is not success. Scoped sync evidence is read from scheduler journal; four-minute freshness is a conservative candidate threshold, not measured SLA. Approval and staging evidence remain mandatory. Primary and per-line cancellation journals now exist behind disabled-by-default flags.
+
+### Candidate cancellation wire and receipt
+With `INTEROP_CANCEL_ENABLED=false`, the historical 0.2 empty-confirm ticket projection remains unchanged (`paid` without a receipt); this is not proof of payment. With the new cancellation feature explicitly enabled after the PM consumer gate, an unreceipted reserved ticket projects `not_applicable`, matching CANCEL/replay/GET with zero refund. Paid cancellations retain the original simulated receipt and `paidAt` in GET; `refundAmount` is the journal amount, not a derived guess. No production flag or contract advertisement is changed.

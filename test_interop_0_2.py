@@ -216,7 +216,9 @@ class Wisata02(unittest.TestCase):
                 idem=key(); headers={**H,'Idempotency-Key':idem}
                 self.assertEqual(C.post(route,json=body,headers=headers).json['code'],'CANCEL_NOT_ALLOWED')
                 pay={'payment':{'method':'simulated','reference':'PAY-'+key(),'amount':h['totalPrice']}}
-                self.assertEqual(C.post(f'{P}/holds/{hid}/confirm',json=pay,headers={**H,'Idempotency-Key':key()}).status_code,200)
+                paid=C.post(f'{P}/holds/{hid}/confirm',json=pay,headers={**H,'Idempotency-Key':key()})
+                self.assertEqual(paid.status_code,200)
+                self.assertTrue(paid.json['payment']['paidAt'])
                 self.assertEqual(C.post(route,json=body,headers={**T,'Idempotency-Key':key()}).status_code,404)
                 before=next((x['remaining'] for x in offers(startDate=visit,limit=100).json['offers'] if x['resourceId']==o['resourceId']),0)
                 r=C.post(route,json=body,headers=headers)
@@ -227,8 +229,11 @@ class Wisata02(unittest.TestCase):
                 self.assertEqual(self.rows(hid)['refund_amount'],amount)
                 after=next(x['remaining'] for x in offers(startDate=visit,limit=100).json['offers'] if x['resourceId']==o['resourceId'])
                 self.assertEqual(after,before+h['quantity'])
-                self.assertEqual(C.get(f'{P}/holds/{hid}',headers=H).json['paymentState'],expected['paymentState'])
-                self.assertNotIn('voucher',C.get(f'{P}/holds/{hid}',headers=H).json)
+                snapshot=C.get(f'{P}/holds/{hid}',headers=H).json
+                self.assertEqual(snapshot['paymentState'],expected['paymentState'])
+                self.assertEqual(snapshot['refundAmount'],amount)
+                self.assertEqual(snapshot['payment'],paid.json['payment'])
+                self.assertNotIn('voucher',snapshot)
                 self.assertEqual(C.post(route,json=body,headers=headers).json,expected)
                 changed={**body,'refund':{**body['refund'],'reference':'REF-other'}}
                 self.assertEqual(C.post(route,json=changed,headers=headers).json['code'],'IDEMPOTENCY_CONFLICT')
@@ -259,6 +264,9 @@ class Wisata02(unittest.TestCase):
         before=next((x['remaining'] for x in offers(limit=100).json['offers'] if x['resourceId']==o['resourceId']),0)
         expected={'reservationState':'cancelled','paymentState':'not_applicable','refundAmount':0}
         with patch.dict(os.environ,{'INTEROP_CANCEL_ENABLED':'true'}):
+            before_cancel=C.get(f'{P}/holds/{hid}',headers=H).json
+            self.assertEqual(before_cancel['paymentState'],'not_applicable')
+            self.assertNotIn('payment',before_cancel)
             response=C.post(route,json=body,headers=headers)
             self.assertEqual(response.status_code,200,response.get_data(as_text=True))
             self.assertEqual(response.json,expected)
@@ -266,6 +274,7 @@ class Wisata02(unittest.TestCase):
             self.assertEqual(C.post(route,json=body,headers={**H,'Idempotency-Key':key()}).json['code'],'CANCEL_NOT_ALLOWED')
         result=C.get(f'{P}/holds/{hid}',headers=H).json
         self.assertEqual((result['reservationState'],result['paymentState']),('cancelled','not_applicable'))
+        self.assertEqual(result['refundAmount'],0)
         self.assertNotIn('payment',result)
         self.assertNotIn('voucher',result)
         after=next(x['remaining'] for x in offers(limit=100).json['offers'] if x['resourceId']==o['resourceId'])
