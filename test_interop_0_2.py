@@ -84,6 +84,34 @@ class Wisata02(unittest.TestCase):
             self.assertIsInstance(o['description'], str)
             self.assertTrue(o['imageUrl'] is None or o['imageUrl'].startswith('https://'), o['imageUrl'])
 
+    def test_canonical_monitor_http_permissions_csv_and_cancellation(self):
+        from unittest.mock import patch
+        secret='monitor-read-only-'+key()
+        correlation='STY-HB-'+key()[:16]
+        auth={'Authorization':'Bearer '+secret}
+        rate_window=patch.dict(wisata._partner_reqs,{},clear=True)
+        rate_window.start();self.addCleanup(rate_window.stop)
+        with patch.dict(os.environ,{'INTEROP_LOG_READ_TOKEN':secret,'INTEROP_CANCEL_ENABLED':'true'}):
+            o=self.first()
+            h=hold(o,ref=correlation+'-L1').json
+            self.assertEqual(act(h['holdId'],'confirm').status_code,200)
+            cancel=C.post(P+'/holds/'+h['holdId']+'/cancel',headers={**H,'Idempotency-Key':key()},json={'reason':'customer_request','refund':{'method':'simulated','reference':'REF-'+key()}})
+            self.assertEqual(cancel.status_code,200,cancel.get_data(as_text=True))
+            self.assertEqual(C.get(P+'/log',headers=H).status_code,403)
+            result=C.get(P+'/log',query_string={'correlationId':correlation,'limit':1},headers=auth)
+            self.assertEqual(result.status_code,200,result.get_data(as_text=True))
+            self.assertTrue(result.json['hasMore'])
+            self.assertEqual(result.json['logs'][0]['correlation_id'],correlation)
+            full=C.get(P+'/log',query_string={'correlationId':correlation},headers=auth).json
+            self.assertTrue(any(x['operation']=='CANCEL' and x['after_json']['refundAmount']==0 for x in full['logs']))
+            self.assertNotIn('qa@example.test',str(full))
+            csv=C.get(P+'/log',query_string={'correlationId':correlation},headers={**auth,'Accept':'text/csv'})
+            self.assertEqual(csv.status_code,200)
+            self.assertIn('log_id,correlation_id',csv.get_data(as_text=True))
+            self.assertEqual(C.get(P+'/log?limit=1001',headers=auth).status_code,400)
+        with patch.dict(os.environ,{'INTEROP_LOG_READ_TOKEN':H['Authorization'][7:]}):
+            self.assertEqual(C.get(P+'/log',headers=H).status_code,403)
+
     def test_01_auth_and_capabilities(self):
         self.assertEqual(C.get(P + '/capabilities').status_code, 401)
         self.assertEqual(C.get(P + '/capabilities', headers={'Authorization': 'Bearer nope'}).status_code, 401)

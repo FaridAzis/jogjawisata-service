@@ -225,6 +225,10 @@ def register(blueprint, database, staff_authorized=lambda: False):
         import basket_checkout
         recovery=basket_checkout.scheduled_recovery(conn,lambda:datetime.now().isoformat(timespec='seconds'))
         if recovery['status']!='disabled':response['recovery']=recovery
+        import interop_log
+        try:
+            conn.execute('DELETE FROM interop_log WHERE created_at<?',(interop_log.cutoff(),));conn.commit()
+        except Exception:conn.rollback()
         return jsonify(response)
 
     @blueprint.post('/admin/catalog-events/sync')

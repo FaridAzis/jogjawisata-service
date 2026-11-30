@@ -51,7 +51,8 @@ def record(direction,peer,op,status,started,body=None,data=None,trace=None,origi
     if getattr(g,'interop_trace_replaced',False) and direction=='in' and not err:err='TRACE_REPLACED'
     business=next((after[k] for k in ('reservationState','paymentState','syncState') if after and k in after),None)
     version=data.get('contract') if data.get('contract') in ('0.2.0','0.3.0') else '0.3.0' if op in ('cancel','event_process') or data.get('schemaVersion')=='1' else '0.2.0'
-    records.append((corr,tr,opaque(event_id),opaque(data.get('holdId')),rid,peer if direction=='in' else 'wisata','wisata' if direction=='in' else peer,'inbound' if direction=='in' else 'outbound',OPS[op],version,status if type(status) is int and 100<=status<=599 else None,business,max(0,int((time.monotonic()-started)*1000)),0,err,json.dumps(before) if before else None,json.dumps(after) if after else None,receiver_action,stamp()))
+    safe_event=event_id if isinstance(event_id,str) and re.fullmatch(re.escape(peer)+r':[0-9]{1,16}',event_id) else None
+    records.append((corr,tr,safe_event,opaque(data.get('holdId')),rid,peer if direction=='in' else 'wisata','wisata' if direction=='in' else peer,'inbound' if direction=='in' else 'outbound',OPS[op],version,status if type(status) is int and 100<=status<=599 else None,business,max(0,int((time.monotonic()-started)*1000)),0,err,json.dumps(before) if before else None,json.dumps(after) if after else None,receiver_action,stamp()))
 def flush(conn):
     rows=getattr(g,'canonical_logs',[])
     if rows:conn.executemany('INSERT INTO interop_log('+','.join(FIELDS[1:])+') VALUES('+','.join('?' for _ in FIELDS[1:])+')',rows)

@@ -206,8 +206,8 @@ def handle_cors_and_request_id(response):
     response.headers['X-Request-Id'] = req_id
     response.headers['X-Trace-ID'] = interop_monitor.trace_header() or req_id
     if re.match(r'^/api(?:/v1)?/interop/',request.path):
-        interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner())
-    if getattr(g,'interop_records',[]) and (not IS_VERCEL or db_turso.is_durable()):
+        interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner(),db)
+    if (getattr(g,'interop_records',[]) or getattr(g,'canonical_logs',[])) and (not IS_VERCEL or db_turso.is_durable()):
         interop_monitor.flush(lambda: db_turso.connect(DB))
     
     cors_env = os.environ.get('CORS_ORIGINS', '').strip()
@@ -1541,7 +1541,7 @@ def canonical_interop_log():
     for name,value in os.environ.items():
         if name=='BOOKING_EVENT_FEED_KEYS':
             other.update(x.split(':',1)[1].strip() for x in value.split(',') if ':' in x)
-        elif name.endswith('_TOKEN') and name!='INTEROP_LOG_READ_TOKEN':other.add(value)
+        elif (name.endswith('_TOKEN') or name.endswith('_SECRET') or name.endswith('_PASSWORD')) and name!='INTEROP_LOG_READ_TOKEN':other.add(value)
     if not admin_only() and not (auth.startswith('Bearer ') and interop_log.authorized(auth[7:],other)):
         return err('Akses ditolak',403)
     return interop_log.respond(db())

@@ -140,13 +140,19 @@ def record(direction,peer,op,status,started,body=None,data=None,outcome=None,tra
         outcome or ('success' if status is not None and 200<=status<300 else 'rejected' if status is not None and 400<=status<500 else 'unavailable'),
         max(0,int((time.monotonic()-started)*1000)),ref,json.dumps(_summary(body),separators=(',',':')),json.dumps(_summary(data),separators=(',',':'))))
 
-def incoming(response,peer):
+def incoming(response,peer,database=None):
     path=re.sub(r'^/api(?:/v1)?/interop','',request.path)
     op=operation(request.method,path)
     if not op or not peer: return
     data=response.get_json(silent=True)
     body=request.get_json(silent=True) if request.method=='POST' else request.args.to_dict()
     tx=(data or {}).get('holdId') if isinstance(data,dict) else None
+    if op=='cancel' and 200<=response.status_code<300 and database and isinstance(data,dict):
+        try:
+            hold_id=path.split('/')[2]
+            row=database().execute('SELECT external_ref FROM bookings WHERE code=? AND source=?',(hold_id,'interop:'+peer)).fetchone()
+            if row:data={**data,'externalRef':row['external_ref'],'holdId':hold_id}
+        except Exception:pass
     record('in',peer,op,response.status_code,getattr(g,'interop_started',time.monotonic()),body,data,transaction=tx)
 
 def flush(connect):
