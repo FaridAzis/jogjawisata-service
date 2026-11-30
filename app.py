@@ -1568,6 +1568,38 @@ def verify_vercel_target():
     if IS_VERCEL and os.getenv('VERCEL_ENV') == 'preview':
         raise RuntimeError('Shared-project preview runtime disabled; use isolated staging')
 
+    if not IS_VERCEL:
+        return
+    # Explicit opt-in for the separate staging project, with no production fallback.
+    staging_database = 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+    marker = os.getenv('WISATA_STAGING_ONLY') == 'true'
+    if not marker:
+        if db_turso.TURSO_DATABASE_URL == staging_database:
+            raise RuntimeError('Staging database requires isolated staging marker')
+        return
+    if os.getenv('VERCEL_ENV') != 'production' or db_turso.TURSO_DATABASE_URL != staging_database or not db_turso.is_turso_configured():
+        raise RuntimeError('Isolated staging database target not approved')
+    if len(os.getenv('SECRET_KEY','')) < 32 or len(os.getenv('INTEROP_OFFER_SIGNING_KEY','')) < 32:
+        raise RuntimeError('Staging signing and session configuration required')
+    peers = {'HOTEL':'https://jogjastay-interop-02.jogjawisata.workers.dev',
+             'TRANSPORT':'https://jogjatrans-interop-02.jogjawisata.workers.dev'}
+    for name, origin in peers.items():
+        # Missing catalog URL would activate the ordinary production fallback.
+        if os.getenv(name+'_API_URL') not in ('', origin):
+            raise RuntimeError('Explicit staging catalogue origin required')
+        addon = os.getenv('ADDON_'+name+'_URL','')
+        if addon not in ('',origin):
+            raise RuntimeError('Non-staging add-on origin refused')
+        if os.getenv('ADDON_ENABLED','').strip().lower() == 'true' and addon != origin:
+            raise RuntimeError('Both staging add-on origins required')
+    if os.getenv('BOOKING_EVENT_SCOPE','') not in ('','staging'):
+        raise RuntimeError('Non-staging event scope refused')
+    if any(os.getenv(flag,'')=='true' for flag in ('BOOKING_EVENT_SYNC_ENABLED','CATALOG_EVENT_SYNC_ENABLED','BASKET_RECOVERY_ENABLED')) and os.getenv('BOOKING_EVENT_SCOPE') != 'staging':
+        raise RuntimeError('Staging event scope required')
+    if os.getenv('WEBHOOK_URLS','').strip():
+        raise RuntimeError('Webhooks disabled on isolated staging')
+
+
 verify_vercel_target()
 if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
     raise RuntimeError('Persistent database and secure session key required on Vercel')

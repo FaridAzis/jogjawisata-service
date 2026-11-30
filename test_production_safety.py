@@ -36,3 +36,31 @@ class TestProductionSafety(unittest.TestCase):
                 app.verify_vercel_target()
         with patch.object(app, 'IS_VERCEL', True), patch.dict('os.environ', {'VERCEL_ENV':'production'}):
             app.verify_vercel_target()
+
+
+    def test_dedicated_staging_target_rejects_cross_environment_settings(self):
+        fixture = {'VERCEL_ENV':'production','WISATA_STAGING_ONLY':'true',
+                   'SECRET_KEY':'fixture-'+'x'*32,'INTEROP_OFFER_SIGNING_KEY':'fixture-'+'y'*32,
+                   'HOTEL_API_URL':'','TRANSPORT_API_URL':''}
+        target='libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+        with patch.object(app,'IS_VERCEL',True), patch.object(app.db_turso,'TURSO_DATABASE_URL',target), patch.object(app.db_turso,'is_turso_configured',return_value=True):
+            with patch.dict('os.environ',fixture,clear=True):
+                app.verify_vercel_target()
+                for extra in ({'WISATA_STAGING_ONLY':'false'},
+                              {'HOTEL_API_URL':'https://jogjastay-hotel-service.jogjawisata.workers.dev'},
+                              {'ADDON_TRANSPORT_URL':'https://jogjatrans-service.jogjawisata.workers.dev'},
+                              {'BOOKING_EVENT_SCOPE':'production'},
+                              {'BOOKING_EVENT_SYNC_ENABLED':'true'},
+                              {'ADDON_ENABLED':'true'},
+                              {'WEBHOOK_URLS':'https://example.invalid/hook'}):
+                    with self.subTest(extra=extra), patch.dict('os.environ',extra):
+                        with self.assertRaises(RuntimeError):
+                            app.verify_vercel_target()
+                with patch.object(app.db_turso,'TURSO_DATABASE_URL','libsql://other.example.invalid'):
+                    with self.assertRaises(RuntimeError):
+                        app.verify_vercel_target()
+                with patch.dict('os.environ',{'ADDON_ENABLED':'true','BOOKING_EVENT_SCOPE':'staging',
+                    'BOOKING_EVENT_SYNC_ENABLED':'true',
+                    'ADDON_HOTEL_URL':'https://jogjastay-interop-02.jogjawisata.workers.dev',
+                    'ADDON_TRANSPORT_URL':'https://jogjatrans-interop-02.jogjawisata.workers.dev'}):
+                    app.verify_vercel_target()
