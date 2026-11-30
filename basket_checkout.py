@@ -315,15 +315,23 @@ def _abort(conn,code,owner,now,held_order):
     for row in reversed(held_order):
         _release(conn,code,row,owner)
     rows=items(conn,code)
+    for row in rows:
+        if row['state']=='NOT_STARTED':
+            _item_update(conn,code,row['item_id'],owner,state='HOLD_FAILED',error_code='NOT_DISPATCHED')
+    rows=items(conn,code)
     uncertain=any(x['state'] in ('HOLD_UNKNOWN','HOLD_IN_FLIGHT','HOLD_PENDING','RELEASE_PENDING','RELEASE_UNKNOWN','HELD') for x in rows)
     _finish(conn,code,owner,'UNKNOWN_BEFORE_PAYMENT' if uncertain else 'REVIEW_REQUIRED',now)
 
-def _paid_proof(d,row,reference):
+def _paid_proof(d,row,reference,code=None):
     voucher=d.get('voucher')
     payment=d.get('payment')
-    return (d.get('holdId')==row['hold_id'] and d.get('reservationState')=='reserved'
+    return (d.get('holdId')==row['hold_id'] and d.get('provider')==row['provider']
+            and d.get('offerId')==row['offer_id']
+            and d.get('externalRef')==_ref(code or row['booking_code'],row['item_id'])
+            and d.get('reservationState')=='reserved'
             and d.get('paymentState')=='paid' and isinstance(payment,dict)
             and payment.get('reference')==reference and payment.get('method')=='simulated'
+            and type(payment.get('amount')) is int and payment['amount']==row['expected_total']
             and type(d.get('totalPrice')) is int and d['totalPrice']==row['expected_total']
             and isinstance(voucher,dict) and isinstance(voucher.get('code'),str) and bool(addons.ID_RE.fullmatch(voucher['code'])))
 
@@ -498,7 +506,7 @@ def reconcile(conn,code,now):
             _item_update(conn,code,iid,owner,state='CONFIRM_UNKNOWN' if paid else 'HOLD_UNKNOWN',error_code='OUTCOME_UNKNOWN')
     lines=items(conn,code)
     if paid:
-        state='CONFIRMED' if all(x['state']=='CONFIRMED' for x in lines) else 'PARTIAL' if any(x['state']=='CONFIRM_FAILED' for x in lines) else 'UNKNOWN'
+        state='CONFIRMED' if all(x['state']=='CONFIRMED' for x in lines) else 'UNKNOWN' if any(x['state']=='CONFIRM_UNKNOWN' for x in lines) else 'PARTIAL' if any(x['state']=='CONFIRM_FAILED' for x in lines) else 'UNKNOWN'
     else:
         state='REVIEW_REQUIRED' if all(x['state'] in ('RELEASED','HOLD_FAILED') for x in lines) else 'UNKNOWN_BEFORE_PAYMENT'
     _finish(conn,code,owner,state,now())

@@ -67,9 +67,8 @@ class Fake:
             h['reservationState'] = 'reserved'
             h['voucher'] = {'code': 'V-' + hid, 'note': 'x'}
             if pay and f != 'unrecorded':
-                h['paymentState'] = 'paid'; h['payment'] = {'method': 'simulated', 'reference': pay['reference']}
-            return 200, {'holdId': hid, 'reservationState': 'reserved', 'paymentState': h['paymentState'], 'voucher': h['voucher'], 'totalPrice': h['totalPrice'],
-                         **({'payment': h['payment']} if h.get('payment') else {})}
+                h['paymentState'] = 'paid'; h['payment'] = {'method': 'simulated', 'reference': pay['reference'], 'amount':pay['amount']+(1 if f=='wrong_amount' else 0)}
+            return 200, dict(h)
         return 404, {'code': 'NOT_FOUND'}
 
 
@@ -273,6 +272,19 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(next(x for x in j['addons'] if x['provider']=='transport')['state'],'CONFIRMED')
         self.assertEqual(len([x for x in self.fake.calls if x[2].endswith('/confirm')]),2)
 
+    def test_wrong_receipt_amount_never_confirms_or_refunds_without_proof(self):
+        code=self.booking()
+        self.fake.confirm_fail['hotel']='wrong_amount'
+        r=self.checkout(code)
+        self.assertEqual(r.status_code,200,r.get_data(as_text=True))
+        j=r.json
+        self.assertEqual(j['status'],'UNKNOWN')
+        h=next(x for x in j['addons'] if x['provider']=='hotel')
+        self.assertEqual(h['state'],'CONFIRM_UNKNOWN')
+        self.assertFalse(h.get('voucher'))
+        self.assertFalse(h.get('refundEligible'))
+        self.assertEqual(next(x for x in j['addons'] if x['provider']=='transport')['state'],'CONFIRMED')
+
     def test_08_unrecorded_payment_is_not_trusted(self):
         self.fake.confirm_fail['hotel'] = 'unrecorded'
         code = self.booking()
@@ -291,7 +303,7 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(len(self.fake.calls),count)
         # An independently completed provider operation is discoverable with GET.
         h=next(iter(self.fake.holds.values()))
-        h.update(reservationState='reserved',paymentState='paid',payment={'method':'simulated','reference':j['order']['paymentReference']},voucher={'code':'V-RECOVERED'})
+        h.update(reservationState='reserved',paymentState='paid',payment={'method':'simulated','reference':j['order']['paymentReference'],'amount':h['totalPrice']},voucher={'code':'V-RECOVERED'})
         r=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth)
         self.assertEqual(r.get_json()['status'],'CONFIRMED')
         self.assertEqual(len([c for c in self.fake.calls if c[2].endswith('/confirm')]),1)
