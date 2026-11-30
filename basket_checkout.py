@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import addons
 
 MAX_ITEMS = 6
+MAX_PER_PROVIDER = 3
 RECOVERY_IDLE_MINUTES = 5
 
 class ClaimLost(RuntimeError):
@@ -182,6 +183,10 @@ def _prepare(conn,code,requests,method,customer,now):
             if existing['fingerprint']!=fingerprint:
                 return None,'BASKET_CONFLICT'
             return None,None
+        # Existing baskets retain their immutable replay semantics.
+        if any(sum(x['provider']==p for x in canonical)>MAX_PER_PROVIDER for p in addons.PROVIDERS):
+            conn.rollback()
+            return None,'ADDON_LINE_LIMIT'
         if conn.execute('SELECT 1 FROM addon_orders WHERE booking_code=? LIMIT 1',(code,)).fetchone():
             conn.rollback()
             return None,'LEGACY_REVIEW'

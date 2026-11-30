@@ -938,6 +938,8 @@ def checkout_basket(code):
         return err('Add-on belum tersedia',503,'ADDON_NOT_CONFIGURED')
     customer={'name':r['name'],'phone':phone.strip(),'email':r['email']}
     out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso)
+    if error=='ADDON_LINE_LIMIT':
+        return err('Maksimal tiga layanan tambahan per jenis',400,'ADDON_LINE_LIMIT')
     if error:
         return jsonify({**out,'code':error,'message':'Pesanan berbeda, tidak aktif, atau membutuhkan pemeriksaan; tidak ada pembayaran baru.'}),409
     out['booking']=booking(one(code))

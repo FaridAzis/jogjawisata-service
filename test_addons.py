@@ -343,6 +343,30 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(len(self.fake.calls),n)
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/refund',json={},headers=self.auth).status_code,409)
 
+    def test_pm_line_limit_rejects_four_rows_without_provider_calls(self):
+        code=self.booking()
+        for provider in ('hotel','transport'):
+            with self.subTest(provider=provider):
+                picks=[{'provider':provider,'offerId':f'offer-{i}','expectedTotalPrice':self.fake.price[provider]} for i in range(4)]
+                r=self.checkout(code,addons=picks)
+                self.assertEqual(r.status_code,400,r.get_data(as_text=True))
+                self.assertEqual(r.get_json()['code'],'ADDON_LINE_LIMIT')
+        self.assertEqual(self.fake.calls,[])
+        self.assertEqual(self.status(code),'PENDING')
+
+    def test_pm_line_limit_allows_three_each_and_replay(self):
+        code=self.booking()
+        picks=[{'provider':p,'offerId':f'{p}-offer-{i}','expectedTotalPrice':self.fake.price[p]} for p in ('hotel','transport') for i in range(3)]
+        r=self.checkout(code,addons=picks)
+        self.assertEqual(r.status_code,200,r.get_data(as_text=True))
+        j=r.get_json()
+        self.assertEqual(j['status'],'CONFIRMED')
+        self.assertEqual(len(j['addons']),6)
+        self.assertEqual(j['order']['allocatedTotal'],j['order']['totalPrice'])
+        n=len(self.fake.calls)
+        self.assertEqual(self.checkout(code,addons=list(reversed(picks))).get_json()['status'],'CONFIRMED')
+        self.assertEqual(len(self.fake.calls),n)
+
     def test_14_unpaid_provider_is_not_offered_or_held(self):
         self.fake.no_payment.add('hotel')
         code=self.booking()
