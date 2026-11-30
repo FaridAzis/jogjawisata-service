@@ -64,6 +64,30 @@ class HttpTursoTest(unittest.TestCase):
         self.assertEqual(cur.lastrowid,1); self.assertEqual(cur.rowcount,1)
         self.c.commit()
         self.assertEqual(dict(self.c.execute('SELECT * FROM bookings').fetchone()),{'id':1,'status':'PENDING'})
+    def test_atomic_insert_is_single_closed_pipeline(self):
+        before=len(self.s.calls)
+        sql="INSERT INTO bookings(status) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM bookings) RETURNING *"
+        rows=self.c.execute_atomic_insert(sql,('PENDING',)).fetchall()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['status'],'PENDING')
+        self.assertEqual(len(self.s.calls),before+1)
+        self.assertEqual([x['type'] for x in self.s.calls[-1]['requests']],['execute','close'])
+        self.assertEqual(self.c.execute_atomic_insert(sql,('PENDING',)).fetchall(),[])
+        self.assertEqual(self.c.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],1)
+    def test_atomic_insert_unknown_outcome_never_retries(self):
+        self.s.fail=True
+        before=len(self.s.calls)
+        with self.assertRaises(sqlite3.OperationalError):
+            self.c.execute_atomic_insert('INSERT INTO bookings(status) VALUES(?)',('A',))
+        self.assertEqual(len(self.s.calls),before+1)
+        with self.assertRaises(sqlite3.OperationalError):
+            self.c.execute_atomic_insert('INSERT INTO bookings(status) VALUES(?)',('A',))
+        self.assertEqual(len(self.s.calls),before+1)
+    def test_atomic_insert_refuses_active_transaction(self):
+        self.c.execute('BEGIN IMMEDIATE')
+        with self.assertRaises(sqlite3.OperationalError):
+            self.c.execute_atomic_insert('INSERT INTO bookings(status) VALUES(?)',('A',))
+        self.c.rollback()
     def test_multi_rows_use_same_transaction_and_rollback(self):
         self.c.execute('BEGIN IMMEDIATE')
         self.c.executemany('INSERT INTO bookings(status) VALUES(?)',[('A',),('B',)])

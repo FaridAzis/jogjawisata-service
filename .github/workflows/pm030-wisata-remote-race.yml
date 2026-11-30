@@ -67,7 +67,7 @@ jobs:
           logs = {}
           prefix = '/api/v1/interop'
 
-          def start(port):
+          def start_once(port):
               logs[port] = tempfile.TemporaryFile(mode='w+t')
               p = subprocess.Popen([sys.executable, '-c', f'import app; app.app.run(host="127.0.0.1",port={port},debug=False,use_reloader=False)'], env=env, stdout=subprocess.DEVNULL, stderr=logs[port])
               processes[port] = p
@@ -80,6 +80,16 @@ jobs:
                   time.sleep(1)
               raise AssertionError('Remote-backed fixture instance did not start')
 
+          def start(port):
+              for attempt in range(3):
+                  try:
+                      start_once(port)
+                      return
+                  except AssertionError:
+                      if port in processes: stop(port)
+                      if attempt==2: raise
+                      time.sleep(10*(attempt+1))
+
           def stop(port):
               p = processes.pop(port)
               p.terminate()
@@ -89,8 +99,11 @@ jobs:
               from collections import Counter
               import re
               # Emit only exception class and fixed, sanitized adapter categories.
-              counts=Counter(re.findall(r'Unhandled exception type: ([A-Za-z0-9_]+)',f.read()))
-              print('server exception counts',port,dict(counts)); f.close()
+              raw=f.read()
+              counts=Counter(re.findall(r'Unhandled exception type: ([A-Za-z0-9_]+)',raw))
+              startup=Counter(re.findall(r'(?:sqlite3\.)?(OperationalError|IntegrityError|RuntimeError|TimeoutError|HTTPError|URLError|SyntaxError|ImportError|ModuleNotFoundError|ValueError):',raw))
+              categories=Counter(re.findall(r'Turso (?:HTTPS request failed: [A-Za-z0-9_]+|SQL error: [A-Z0-9_]+|SQL constraint: [A-Z0-9_]+)',raw))
+              print('server exception counts',port,dict(counts),'startup classes',dict(startup),'adapter categories',dict(categories)); f.close()
 
           def request(port, path, token=a, body=None, key=None):
               headers = {'Accept':'application/json'}
@@ -99,7 +112,7 @@ jobs:
               if body is not None: headers['Content-Type']='application/json'
               req = urllib.request.Request(f'http://127.0.0.1:{port}'+path, headers=headers, data=json.dumps(body).encode() if body is not None else None)
               try:
-                  with urllib.request.urlopen(req,timeout=35) as r: return r.status,json.load(r)
+                  with urllib.request.urlopen(req,timeout=90) as r: return r.status,json.load(r)
               except urllib.error.HTTPError as e: return e.code,json.load(e)
 
           def query(sql, params=(), commit=False):

@@ -345,33 +345,48 @@ def attach(api_bp, deps):
             return ierr(422, 'INVALID_OFFER', 'Offer no longer matches the current catalog.')
 
         conn = db()
-        conn.execute('BEGIN IMMEDIATE')  # serialise the quota check and the insert
+        code, now = new_code(), now_iso()
+        expires = (datetime.now() + timedelta(minutes=HOLD_TTL_MIN)).isoformat(timespec='seconds')
+        # One conditional write. SQLite serializes INSERT statements with direct
+        # bookings and concurrent partner holds; quota and both idempotency
+        # predicates are evaluated within the same write, not in a remote
+        # interactive transaction spanning several HTTP round trips.
+        sql = (
+            'INSERT INTO bookings(code,destination_id,visit_date,qty,tier,unit_price,total,name,email,phone,status,'
+            'refund_amount,refund_reason,created_at,updated_at,user_id,expires_at,source,external_ref,idempotency_key,'
+            'request_fingerprint,offer_id) '
+            'SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? '
+            'WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE source=? AND (idempotency_key=? OR external_ref=?)) '
+            'AND EXISTS (SELECT 1 FROM destinations WHERE id=? AND daily_quota >= ? + '
+            '(SELECT COALESCE(SUM(qty),0) FROM bookings WHERE destination_id=? AND visit_date=? AND code!=\'\' '
+            'AND (status=\'PAID\' OR (status=\'PENDING\' AND expires_at IS NOT NULL AND expires_at > ?)))) '
+            'RETURNING *'
+        )
+        params = (code, d['id'], day, qty, 'base', unit, unit * qty, name, email, phone, 'PENDING', 0, None, now, now,
+                  None, expires, source, ext, key, fingerprint, body['offerId'],
+                  source, key, ext, d['id'], qty, d['id'], day, now)
         try:
-            # Recheck inside the write transaction, including concurrent retries.
-            old = conn.execute('SELECT * FROM bookings WHERE source=? AND (idempotency_key=? OR external_ref=?) '
-                               'ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1',
-                               (source, key, ext, key)).fetchone()
-            if old:
-                conn.rollback()
-                if old['request_fingerprint'] != fingerprint or old['idempotency_key'] != key:
-                    return ierr(409, 'IDEMPOTENCY_CONFLICT', 'Key or externalRef already used for a different request.')
-                return jsonify(hold_value(old)), 200
-            if sold(d['id'], day) + qty > d['daily_quota']:
-                conn.rollback()
-                return ierr(409, 'NOT_AVAILABLE', 'Not enough tickets left on that date.')
-            code, now = new_code(), now_iso()
-            expires = (datetime.now() + timedelta(minutes=HOLD_TTL_MIN)).isoformat(timespec='seconds')
-            conn.execute(
-                'INSERT INTO bookings(code,destination_id,visit_date,qty,tier,unit_price,total,name,email,phone,status,'
-                'refund_amount,refund_reason,created_at,updated_at,user_id,expires_at,source,external_ref,idempotency_key,'
-                'request_fingerprint,offer_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (code, d['id'], day, qty, 'base', unit, unit * qty, name, email, phone, 'PENDING', 0, None, now, now,
-                 None, expires, source, ext, key, fingerprint, body['offerId']))
-            conn.commit()
+            if hasattr(conn, 'execute_atomic_insert'):
+                rows = conn.execute_atomic_insert(sql, params).fetchall()
+            else:
+                rows = conn.execute(sql, params).fetchall()
+                conn.commit()
         except Exception:
             conn.rollback()
             raise
-        return jsonify(hold_value(hold_row(partner, code))), 201
+        if rows:
+            return jsonify(hold_value(rows[0])), 201
+        # A competing request may have committed the exact same key while
+        # this request was preparing. Reconcile it before reporting stock.
+        old = conn.execute('SELECT * FROM bookings WHERE source=? AND (idempotency_key=? OR external_ref=?) '
+                           'ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1',
+                           (source, key, ext, key)).fetchone()
+        if old:
+            if old['request_fingerprint'] != fingerprint or old['idempotency_key'] != key:
+                return ierr(409, 'IDEMPOTENCY_CONFLICT', 'Key or externalRef already used for a different request.')
+            return jsonify(hold_value(old)), 200
+        return ierr(409, 'NOT_AVAILABLE', 'Not enough tickets left on that date.')
+
 
     # ── GET /interop/holds/{id} ──────────────────────────────────────────────
     @api_bp.get('/interop/holds/<hold_id>')
