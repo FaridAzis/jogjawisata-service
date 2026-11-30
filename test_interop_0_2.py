@@ -216,6 +216,38 @@ class Wisata02(unittest.TestCase):
             conn.execute('UPDATE destinations SET daily_quota=? WHERE id=(SELECT MIN(id) FROM destinations)', (orig_quota,))
             conn.commit(); conn.close()
 
+    def test_05b_thirty_concurrent_holds_for_last_ticket(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+        day=(date.today()+timedelta(days=60)).isoformat()
+        with sqlite3.connect(os.environ['DB_PATH']) as conn:
+            resource,quota=conn.execute('SELECT id,daily_quota FROM destinations ORDER BY id LIMIT 1').fetchone()
+            conn.execute('UPDATE destinations SET daily_quota=1 WHERE id=?',(resource,))
+        try:
+            with patch.dict(wisata._partner_reqs,{},clear=True):
+                offer=next(o for o in offers(startDate=day,limit=100).json['offers'] if o['resourceId']==str(resource))
+                self.assertEqual(offer['remaining'],1)
+                barrier=Barrier(30,timeout=20)
+                def attempt(n):
+                    body={'offerId':offer['offerId'],'externalRef':'RACE-'+uuid.uuid4().hex,
+                          'consent':True,'customer':{'name':'Fixture QA','email':'qa@example.test'}}
+                    barrier.wait()
+                    with wisata.app.test_client() as client:
+                        reply=client.post(P+'/holds',json=body,headers={**H,'Idempotency-Key':key()})
+                        return reply.status_code,reply.json
+                with ThreadPoolExecutor(max_workers=30) as pool:
+                    replies=list(pool.map(attempt,range(30)))
+                winners=[data for status,data in replies if status==201]
+                self.assertEqual(len(winners),1,replies)
+                self.assertEqual(sum(status==409 and data['code']=='NOT_AVAILABLE' for status,data in replies),29)
+                self.assertNotIn(str(resource),[o['resourceId'] for o in offers(startDate=day,limit=100).json['offers']])
+                self.assertEqual(act(winners[0]['holdId'],'release').status_code,200)
+                self.assertIn(str(resource),[o['resourceId'] for o in offers(startDate=day,limit=100).json['offers']])
+        finally:
+            with sqlite3.connect(os.environ['DB_PATH']) as conn:
+                conn.execute('UPDATE destinations SET daily_quota=? WHERE id=?',(quota,resource))
+
     def test_06b_simulated_payment_on_confirm(self):
         self.assertTrue(C.get(P + '/capabilities', headers=H).json['paymentSupported'])
         o = offers().json['offers'][0]
