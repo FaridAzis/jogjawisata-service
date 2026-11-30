@@ -880,12 +880,24 @@ def addon_revisions(code):
     response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()),**({'sync':sync} if sync else {}))
     response.headers['Cache-Control']='no-store';return response
 
+def basket_primary_policy(ticket,order):
+    if not ticket or not order or ticket['status']!='PAID' or ticket['source']!='web' or ticket['total']!=order['ticket_total'] or not ticket['paid_at']: return None
+    pct=refund_percent((date.fromisoformat(ticket['visit_date'])-date.today()).days)
+    return ticket['total']*pct//100 if pct else None
+
 @api_bp.get('/bookings/<code>/addons')
 def booking_addons(code):
     r=one(code)
     if not r: return err('Booking tidak ditemukan',404)
     if not can_modify_booking(r): return err('Akses ditolak',403)
-    return jsonify({'code':code, **basket_checkout.result(db(),code)})
+    conn=db();result=basket_checkout.result(conn,code)
+    row=basket_checkout.order(conn,code)
+    if os.getenv('BASKET_CANCEL_ENABLED','')=='true' and result.get('order') and result['status']!='CANCELLED' and basket_checkout.cancellation_eligible(conn,code,row,basket_checkout.items(conn,code)):
+        amount=basket_primary_policy(r,row)
+        result['order'].update(cancelAllEligible=amount is not None,primaryRefundEstimate=amount)
+        for item in result['addons']:
+            if item['state']=='CONFIRMED':item['cancelEligible']=True
+    response=jsonify({'code':code,**result});response.headers['Cache-Control']='no-store';return response
 
 @api_bp.post('/bookings/<code>/addons/reconcile')
 def reconcile_basket(code):
@@ -930,11 +942,7 @@ def cancel_paid_basket(code):
     body=request.get_json(silent=True)
     if not isinstance(body,dict) or body.get('consent') is not True or body.get('cancelAll') is not True:
         return err('Konfirmasi pembatalan seluruh keranjang wajib',400,'INVALID_CANCEL_REQUEST')
-    def policy(ticket,order):
-        if not ticket or ticket['status']!='PAID' or ticket['source']!='web' or ticket['total']!=order['ticket_total'] or not ticket['paid_at']: return None
-        pct=refund_percent((date.fromisoformat(ticket['visit_date'])-date.today()).days)
-        return ticket['total']*pct//100 if pct else None
-    out,error=basket_checkout.cancel_whole_basket(db(),code,now_iso,policy)
+    out,error=basket_checkout.cancel_whole_basket(db(),code,now_iso,basket_primary_policy)
     if error:return jsonify({**out,'code':error}),409
     return jsonify(out)
 

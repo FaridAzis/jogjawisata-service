@@ -169,7 +169,7 @@ def result(conn,code):
                     refundState='done' if cancellation['refund_amount'] else 'none',refundAmount=cancellation['refund_amount'],
                     refundReference=cancellation['reference'],settlementState='reversed' if cancellation['refund_amount'] else 'allocated',
                     settlementReversedAmount=cancellation['refund_amount'],voucher=None,refundEligible=False)
-            elif cancellation['armed'] and cancellation['state']=='pending_confirmation':
+            elif cancellation['armed'] and cancellation['state']!='done':
                 line['voucher']=None  # a dispatched cancellation may already have invalidated it
         line['canonical']=canonical_line(line,cancellation,refund)
         lines.append(line)
@@ -179,7 +179,7 @@ def result(conn,code):
     reversed_total+=primary_refund
     refunded=sum(x['amount'] for x in recorded.values())+reversed_total
     allocated=(row['ticket_total']-primary_refund if row['payment_state']=='paid' else 0)+sum(x['totalPrice']-x.get('settlementReversedAmount',0) for x in lines if x['settlementState'] in ('allocated','reversed'))
-    status=('CANCELLED' if primary and primary['state']=='done' else 'CANCEL_PENDING' if primary and primary['state']=='requested' else 'CANCEL_PENDING' if any(x['armed'] and x['state']=='pending_confirmation' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state'])
+    status=('CANCELLED' if primary and primary['state']=='done' else 'CANCEL_PENDING' if primary and primary['state']!='done' else 'CANCEL_PENDING' if any(x['armed'] and x['state']!='done' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state'])
     order_status=canonical_order_status(status,lines)
     canonical={'orderStatus':order_status,'paymentState':('refunded' if refunded==row['total'] else 'partially_refunded') if refunded else row['payment_state'],
         'settlementState':'reversed' if reversed_total else 'allocated' if row['payment_state']=='paid' and row['total']==allocated+refunded else None,

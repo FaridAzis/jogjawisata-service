@@ -4080,10 +4080,10 @@
               <polyline points="10,18 15,24 26,12" stroke="#16a34a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="100" stroke-dashoffset="100" style="animation:drawCheck 0.6s ease 0.3s forwards"/>
             </svg>
           </div>
-          <h1 class="h1">Tiket wisata dibayar</h1>
+          <h1 class="h1" id="ticketReceiptTitle">Tiket wisata dibayar</h1>
           <p style="color:var(--text-3);margin-top:0.5rem">E-ticket wisata siap. Periksa status setiap layanan tambahan di bawah.</p>
         </div>
-        <div class="eticket">
+        <div class="eticket" id="primaryTicketReceipt">
           <div class="eticket-top">
             <div style="font-size:0.8rem;opacity:0.8;margin-bottom:0.25rem">KODE BOOKING</div>
             <div class="eticket-code">${esc(b.code)}</div>
@@ -4293,6 +4293,7 @@
         };
         const ADDON_STATE = {
             CONFIRMED: ['basket-state-ok', 'Reservasi terkonfirmasi'],
+            CANCELLED: ['basket-state-warn','Reservasi dibatalkan'],
             NOT_STARTED: ['basket-state-warn', 'Belum dikirim'],
             HOLD_IN_FLIGHT: ['basket-state-warn', 'Permintaan hold sedang diperiksa'],
             HOLD_PENDING: ['basket-state-warn', 'Status hold belum pasti'],
@@ -4312,7 +4313,7 @@
             if (!el) return;
             try {
                 const r = await api(`/bookings/${encodeURIComponent(code)}/addons`);
-                if (!r.addons || !r.addons.length) return;
+                if (!r.addons || (!r.addons.length&&!r.order)) return;
                 const rows = r.addons.map(a => {
                     const st = a.state === 'CONFIRMED' && a.paymentState !== 'paid' ? ['basket-state-warn', 'Reservasi terkonfirmasi; pembayaran belum terverifikasi'] : (ADDON_STATE[a.state] || ['basket-state-warn', a.state]);
                     const why = a.errorCode ? ` (${ADDON_REASON[a.errorCode] || a.errorCode})` : '';
@@ -4324,12 +4325,26 @@
                 const invoice = r.order ? `<div class="price-summary"><div class="price-row"><span>Pesanan induk</span><span>${esc(r.order.orderId)}</span></div><div class="price-row"><span>Status pesanan</span><span>${esc(r.status)}</span></div><div class="price-row"><span>Pembayaran simulasi</span><span>${esc(r.order.paymentState)}</span></div><div class="price-row"><span>Total keranjang</span><span>${fmt(r.order.totalPrice)}</span></div><div class="price-row"><span>Alokasi terverifikasi</span><span>${fmt(r.order.allocatedTotal)}</span></div><div class="price-row"><span>Alokasi menunggu</span><span>${fmt(r.order.pendingAllocation)}</span></div><div class="price-row"><span>Refund simulasi</span><span>${fmt(r.order.refundedTotal||0)}</span></div><div class="price-row"><span>Pembayaran bersih</span><span>${fmt(r.order.netPaidTotal??r.order.totalPrice)}</span></div></div>` : '';
                 el.innerHTML = `<div style="margin-bottom:1rem"><div style="font-weight:700;font-size:0.85rem;margin-bottom:0.25rem">Add-on pesanan ini</div>${invoice}${rows}${bad && r.order && r.order.recoveryAvailable && r.status!=='REVIEW_REQUIRED' ? '<button type="button" class="btn btn-ghost btn-sm" id="reconcileBasket">Periksa status provider</button>' : ''}
                   ${bad ? '<div class="basket-note" style="margin-top:0.5rem">Satu atau lebih layanan belum selesai. Jangan bayar ulang. Periksa status atau hubungi layanan pelanggan.</div>' : ''}</div>`;
+                if(r.status==='CANCELLED'){
+                    const ticket=document.getElementById('primaryTicketReceipt');if(ticket)ticket.hidden=true;
+                    const title=document.getElementById('ticketReceiptTitle');if(title){title.textContent='Pesanan dibatalkan';const note=title.nextElementSibling;if(note)note.textContent='Tiket tidak berlaku. Lihat refund yang tercatat di bawah.';}
+                }
                 const eligible=r.addons.filter(a=>a.refundEligible);
                 if(eligible.length){
                     const section=document.createElement('div'); section.className='basket-note';
                     section.innerHTML=`<label><input type="checkbox" id="refundUnfulfilledConsent"> Saya setuju mencatat refund simulasi untuk layanan gagal senilai ${fmt(eligible.reduce((n,a)=>n+a.totalPrice,0))}. Tiket dan layanan terkonfirmasi tetap berlaku.</label><br><button type="button" id="refundUnfulfilledBtn" class="btn btn-ghost btn-sm">Refund layanan gagal</button>`;
                     el.appendChild(section);
                     section.querySelector('#refundUnfulfilledBtn').onclick=async()=>{ const btn=section.querySelector('#refundUnfulfilledBtn'); if(!section.querySelector('#refundUnfulfilledConsent').checked){toast('Konfirmasi refund simulasi terlebih dahulu.','info');return;} btn.disabled=true;try{await api(`/bookings/${encodeURIComponent(code)}/addons/refund`,{method:'POST',body:JSON.stringify({itemIds:eligible.map(a=>a.itemId),consent:true})});await loadAddonResult(code);}catch(e){toast(e.data?.message||e.message,'error');btn.disabled=false;} };
+                }
+                const cancellable=r.addons.filter(a=>a.cancelEligible===true);
+                if(cancellable.length||r.order?.cancelAllEligible){
+                    const section=document.createElement('div');section.className='basket-note';section.textContent='Pembatalan simulasi. Refund layanan tambahan mengikuti kebijakan provider dan diverifikasi setelah pembatalan.';
+                    const picks=[];
+                    for(const line of cancellable){const label=document.createElement('label');const cb=document.createElement('input');cb.type='checkbox';label.append(cb,document.createTextNode(' '+(BASKET_LABEL[line.provider]?.name||line.provider)+' · '+fmt(line.totalPrice)+(line.cancellationState?' · '+line.cancellationState:'')));section.append(document.createElement('br'),label);picks.push({cb,line});}
+                    const action=async(btn,path,body)=>{btn.disabled=true;try{await api('/bookings/'+encodeURIComponent(code)+path,{method:'POST',body:JSON.stringify(body)});await loadAddonResult(code);}catch(e){toast(e.data?.message||e.message,'error');await loadAddonResult(code);}};
+                    if(picks.length){const btn=document.createElement('button');btn.type='button';btn.className='btn btn-ghost btn-sm';btn.textContent='Batalkan layanan terpilih';btn.onclick=()=>{const itemIds=picks.filter(x=>x.cb.checked).map(x=>x.line.itemId);if(itemIds.length&&confirm('Batalkan layanan terpilih? Refund mengikuti kebijakan provider.'))void action(btn,'/addons/cancel',{consent:true,itemIds});};section.append(document.createElement('br'),btn);}
+                    if(r.order.cancelAllEligible){const btn=document.createElement('button');btn.type='button';btn.className='btn btn-ghost btn-sm';btn.textContent='Batalkan seluruh pesanan';const note=document.createElement('p');note.textContent='Estimasi refund tiket: '+fmt(r.order.primaryRefundEstimate)+'. Refund add-on sesuai kebijakan provider.';section.append(note,btn);btn.onclick=()=>{if(confirm('Batalkan tiket dan seluruh layanan tersisa? Estimasi refund tiket '+fmt(r.order.primaryRefundEstimate)+'.'))void action(btn,'/basket/cancel',{consent:true,cancelAll:true});};}
+                    el.append(section);
                 }
                 const retry = document.getElementById('reconcileBasket');
                 if (retry) retry.addEventListener('click', async () => { retry.disabled=true; try { await api(`/bookings/${encodeURIComponent(code)}/addons/reconcile`, {method:'POST'}); await loadAddonResult(code); } catch(e) { toast('Status belum dapat diperiksa.', 'error'); retry.disabled=false; } });
@@ -4378,6 +4393,9 @@
                 clearInterval(_payTimer);
                 showSuccessScreen(b);
                 return;
+            }
+            if (['REFUNDED','CANCELLED'].includes(b.status)) {
+                clearInterval(_payTimer);root.innerHTML='<h2 class="h2">Pesanan dibatalkan</h2><p>Tiket tidak berlaku. Periksa rincian refund.</p><div id="addonResult"></div><button class="btn btn-primary" onclick="location.hash=\'#/pesanan\'">Kembali ke Pesanan Saya</button>';if(b.basketLinked)loadAddonResult(b.code);return;
             }
             if (b.status === 'EXPIRED' || _payState.expired) {
                 clearInterval(_payTimer);
