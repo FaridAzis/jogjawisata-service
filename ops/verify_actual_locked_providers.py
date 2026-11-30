@@ -12,11 +12,13 @@ assert os.path.isabs(os.environ['DB_PATH'])
 token=os.environ['QA_TOKEN']
 event=os.environ['QA_EVENT']
 reader=os.environ['QA_EVENT_WISATA_READER']
-assert reader!=event
+transport_event=os.environ['QA_EVENT_WISATA_TRANSPORT']
+assert len({reader,event,transport_event})==3
 os.environ.update(SECRET_KEY=token_hex(32),ADMIN_PASSWORD='',ADMIN_TOKEN=token_hex(32),
     ADDON_ENABLED='true',ADDON_ALLOW_LOCAL='1',ADDON_HOTEL_URL='http://127.0.0.1:8781',
     ADDON_TRANSPORT_URL='http://127.0.0.1:8782',ADDON_HOTEL_TOKEN=token,ADDON_TRANSPORT_TOKEN=token,
-    BOOKING_EVENT_SCOPE='staging',BOOKING_EVENT_HOTEL_TOKEN=event,BOOKING_EVENT_TRANSPORT_TOKEN=event,
+    BOOKING_EVENT_SCOPE='staging',BOOKING_EVENT_HOTEL_TOKEN=event,BOOKING_EVENT_TRANSPORT_TOKEN=transport_event,
+    BOOKING_EVENT_CANONICAL_ENABLED='true',
     BOOKING_EVENT_FEED_KEYS='hotel:'+reader)
 import app as wisata
 import addons
@@ -133,6 +135,7 @@ def run():
         assert c.post(other_base+'/cancel',headers=auth).status_code==200
     print('PASS actual unpaid hold compensation, authoritative read, no charge and replay preserves stock')
 
+    import json
     with sqlite3.connect(wisata.DB) as db:
         db.row_factory=sqlite3.Row
         for peer in ('hotel','transport'):
@@ -140,7 +143,11 @@ def run():
             assert synced['status']=='ok' and synced['received']>0
             assert booking_events.revisions(db)[peer]>0
             assert booking_events.sync_peer(db,peer)['received']==0
-            assert db.execute('SELECT COUNT(*) FROM booking_event_inbox WHERE provider=?',(peer,)).fetchone()[0]>0
+            events=[json.loads(row[0]) for row in db.execute('SELECT payload FROM booking_event_inbox WHERE provider=? ORDER BY sequence',(peer,))]
+            assert events and all(e['schemaVersion']=='1' and e['sequence']>=1000000000000 for e in events), peer
+            assert {'awaiting_payment','reserved','released'} <= {e['status'] for e in events}, peer
+            assert any(e['status']=='reserved' and e['paymentState']=='paid' for e in events), peer
+            print('PASS canonical v1 hold, release and paid events from '+peer+' -> Wisata')
     # Exercise a real staff stock change on the disposable Transport instance.
     # Restore the original stock before other origin checkout scenarios.
     import urllib.request
@@ -189,9 +196,10 @@ def run():
     print('PASS actual Hotel catalogue and Transport staff stock invalidations -> Wisata scoped inbox and authoritative offers')
     assert c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event}).status_code==401
     feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+reader})
-    assert feed.status_code==200 and any(e['status']=='PAID' and e['resourceId']==str(dest) for e in feed.json['events'])
+    assert feed.status_code==200 and any(e['status']=='reserved' and e['paymentState']=='paid' and e['resourceId']==str(dest) for e in feed.json['events'])
+    assert all(e['schemaVersion']=='1' for e in feed.json['events'])
     print('PASS actual Hotel and Transport HTTP event feeds -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
-    print('LIMIT: pre-confirm hold event coverage and reverse consumer paths not established; no remote HTTPS acceptance')
+    print('LIMIT: canonical local event verification; actual scheduler lag and remote HTTPS acceptance not established')
 
 if __name__=='__main__':
     run()

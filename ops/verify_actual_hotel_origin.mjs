@@ -154,8 +154,8 @@ try{
   assert.ok(last>0);
   const stored=db.prepare('SELECT payload FROM booking_event_inbox WHERE scope=? AND provider=? ORDER BY sequence').all('staging',peer).map(r=>JSON.parse(r.payload));
   assert.ok(stored.length>0);
-  assert.ok(stored.every(e=>e.provider===peer&&e.eventId===peer+':'+e.sequence));
-  assert.ok(stored.some(e=>e.paymentState==='paid'||e.status==='PAID'),'Expected actual paid booking event');
+  assert.ok(stored.every(e=>e.provider===peer&&e.eventId===peer+':'+e.sequence&&e.schemaVersion==='1'&&e.sequence>=1_000_000_000_000));
+  assert.ok(stored.some(e=>e.paymentState==='paid'&&e.status==='reserved'),'Expected actual canonical paid booking event');
   const replay=await syncPeerEvents(eventEnv,peer,localFetch);
   assert.equal(replay.received,0);
   assert.equal(replay.nextCursor,last);
