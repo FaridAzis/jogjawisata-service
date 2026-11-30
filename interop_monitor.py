@@ -3,6 +3,7 @@ signed offers, voucher codes, bearer credentials, or arbitrary upstream error te
 Operational traces are best-effort; the transactional outbox and basket are authoritative.
 """
 import hashlib
+import interop_log
 import json
 import re
 import time
@@ -22,9 +23,10 @@ DDL="""CREATE TABLE IF NOT EXISTS interop_trace(
 PEERS={'hotel','transport','wisata','itinerary'}
 STATES={'awaiting_payment','reserved','cancelled','expired','paid','unpaid','refunded','not_assigned','ticket_issued','recorded','confirmed'}
 CODES={'NOT_AVAILABLE','HOLD_EXPIRED','HOLD_RELEASED','INVALID_OFFER','INVALID_PAYMENT','PAYMENT_NOT_SUPPORTED','IDEMPOTENCY_CONFLICT','UNAUTHORIZED','INTEROP_NOT_CONFIGURED','OUTCOME_UNKNOWN','NOT_READY','ADDON_NOT_CONFIGURED','INVALID_CURSOR','CONSENT_REQUIRED','VALIDATION_ERROR'}
-OPS={'capabilities','offers','hold','status','confirm','release','events','catalog_events','availability_refresh'}
+OPS={'capabilities','offers','hold','status','confirm','release','cancel','events','catalog_events','availability_refresh'}
 def install(conn):
     conn.execute(DDL)
+    interop_log.install(conn)
 
 def opaque(value):
     return hashlib.sha256(value.encode()).hexdigest()[:24] if isinstance(value,str) and 0<len(value)<=2048 else None
@@ -34,8 +36,8 @@ def operation(method,path):
     if path=='/booking-events': return 'events'
     if path=='/catalog-events': return 'catalog_events'
     if path=='/holds' and method=='POST': return 'hold'
-    if re.fullmatch(r'/holds/[A-Za-z0-9_-]+(?:/(?:confirm|release))?',path):
-        return path.rsplit('/',1)[1] if path.endswith(('/confirm','/release')) else 'status'
+    if re.fullmatch(r'/holds/[A-Za-z0-9_-]+(?:/(?:confirm|release|cancel))?',path):
+        return path.rsplit('/',1)[1] if path.endswith(('/confirm','/release','/cancel')) else 'status'
     return None
 
 _origin_trace=ContextVar('interop_origin_trace',default=None)
@@ -70,6 +72,7 @@ def outgoing_trace_headers():
 def begin():
     g.interop_started=time.monotonic()
     g.interop_records=[]
+    g.canonical_logs=[]
     parent=request.headers.get('traceparent','')
     parsed=parse_traceparent(parent)
     g.interop_trace_replaced=bool(parent and not parsed)
@@ -130,6 +133,8 @@ def record(direction,peer,op,status,started,body=None,data=None,outcome=None,tra
     if not has_request_context() or peer not in PEERS or peer=='wisata' or op not in OPS: return
     records=getattr(g,'interop_records',None)
     if records is None or len(records)>=100: return
+    ctx=_origin_trace.get()
+    interop_log.record(direction,peer,op,status,started,body,data,trace_header(),ctx[0] if ctx else None)
     ref=opaque(transaction) or opaque((request.view_args or {}).get('code'))
     records.append((trace_header(),g.request_id,direction,peer if direction=='in' else 'wisata','wisata' if direction=='in' else peer,op,status,
         outcome or ('success' if status is not None and 200<=status<300 else 'rejected' if status is not None and 400<=status<500 else 'unavailable'),
@@ -146,7 +151,7 @@ def incoming(response,peer):
 
 def flush(connect):
     records=getattr(g,'interop_records',[])
-    if not records: return
+    if not records and not getattr(g,'canonical_logs',[]): return
     conn=None
     try:
         conn=connect()
@@ -154,6 +159,7 @@ def flush(connect):
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",records)
         # Bound operational storage; authoritative transaction journals are not pruned.
         conn.execute('DELETE FROM interop_trace WHERE sequence <= (SELECT COALESCE(MAX(sequence),0)-5000 FROM interop_trace)')
+        interop_log.flush(conn)
         conn.commit()
     except Exception:
         if conn:

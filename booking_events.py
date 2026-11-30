@@ -396,11 +396,13 @@ def _sync_stream(connection, peer, catalog):
         cursor=clean['sequence']
     if type(page.get('nextCursor')) is not int or page['nextCursor']!=cursor or (page['hasMore'] and not events):
         raise ValueError('Invalid next cursor')
+    actions=[]
     try:
         for event in normalized:
             payload=json.dumps(event,separators=(',',':'))
-            connection.execute(f"INSERT INTO {table}(scope,provider,sequence,payload) VALUES(?,?,?,?) ON CONFLICT(scope,provider,sequence) DO NOTHING",
+            inserted=connection.execute(f"INSERT INTO {table}(scope,provider,sequence,payload) VALUES(?,?,?,?) ON CONFLICT(scope,provider,sequence) DO NOTHING",
                 (scope,peer,event['sequence'],payload))
+            actions.append('stored' if inserted.rowcount==1 else 'duplicate_ignored')
             # Another sync may have committed this sequence since our read.
             # An identical replay is safe; a conflicting immutable event must
             # reject the entire page rather than advance the cursor silently.
@@ -413,6 +415,10 @@ def _sync_stream(connection, peer, catalog):
     except Exception:
         connection.rollback()
         raise
+    if not catalog:
+        import interop_log
+        for event,action in zip(normalized,actions):
+            interop_log.record('in',peer,'event_process',None,time.monotonic(),data={'reservationState':event.get('status'),'paymentState':event.get('paymentState'),'quantity':event.get('quantity'),'schemaVersion':event.get('schemaVersion')},trace=interop_monitor.trace_header(),event_id=event.get('eventId'),receiver_action=action)
     return {'status':'ok','received':len(normalized),'nextCursor':cursor,'hasMore':page['hasMore']}
 
 

@@ -6,6 +6,7 @@ import webhooks
 import basket_checkout
 import booking_events
 import interop_monitor
+import interop_log
 import integrations
 import db_turso
 
@@ -1532,6 +1533,18 @@ def production_safety():
         if request.method == 'PUT' and re.fullmatch(r'/api(?:/v1)?/bookings/[^/]+', path):
             return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
     return None
+
+@api_bp.get('/interop/log')
+def canonical_interop_log():
+    auth=request.headers.get('Authorization','')
+    other=set(parse_partner_keys().values())|{ADMIN_TOKEN}
+    for name,value in os.environ.items():
+        if name=='BOOKING_EVENT_FEED_KEYS':
+            other.update(x.split(':',1)[1].strip() for x in value.split(',') if ':' in x)
+        elif name.endswith('_TOKEN') and name!='INTEROP_LOG_READ_TOKEN':other.add(value)
+    if not admin_only() and not (auth.startswith('Bearer ') and interop_log.authorized(auth[7:],other)):
+        return err('Akses ditolak',403)
+    return interop_log.respond(db())
 
 booking_events.register(api_bp,db,admin_only)
 app.register_blueprint(api_bp, url_prefix='/api')
