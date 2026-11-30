@@ -449,11 +449,18 @@ def expire_stale():
     - PAID dengan pending_visit_date lewat waktu -> buang pending, tanggal lama tetap
     """
     now = now_iso()
-    db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE status='PENDING' AND expires_at IS NOT NULL AND expires_at < ?",
-        (now, now))
-    db().execute("UPDATE bookings SET pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, updated_at=? WHERE status='PAID' AND pending_visit_date IS NOT NULL AND expires_at IS NOT NULL AND expires_at < ?",
-        (now, now))
-    db().commit()
+    conn = db()
+    pending = "status='PENDING' AND expires_at IS NOT NULL AND expires_at < ?"
+    reschedule = "status='PAID' AND pending_visit_date IS NOT NULL AND expires_at IS NOT NULL AND expires_at < ?"
+    # Avoid taking a remote write lock for every request when there is no work.
+    # UPDATE predicates are rechecked by SQLite; a newly expired row is handled
+    # on the next request, and sold() independently excludes expired holds.
+    if not conn.execute("SELECT 1 FROM bookings WHERE ("+pending+") OR ("+reschedule+") LIMIT 1",
+                        (now, now)).fetchone():
+        return
+    conn.execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE "+pending, (now, now))
+    conn.execute("UPDATE bookings SET pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, updated_at=? WHERE "+reschedule, (now, now))
+    conn.commit()
 
 def sold(dest_id, day, exclude=None):
     """Kuota terjual = PAID + PENDING yang belum kedaluwarsa."""

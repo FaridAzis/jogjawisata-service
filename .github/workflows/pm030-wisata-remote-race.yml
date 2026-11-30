@@ -64,10 +64,12 @@ jobs:
           env = dict(os.environ)
           day = (date.today() + timedelta(days=45)).isoformat()
           processes = {}
+          logs = {}
           prefix = '/api/v1/interop'
 
           def start(port):
-              p = subprocess.Popen([sys.executable, '-c', f'import app; app.app.run(host="127.0.0.1",port={port},debug=False,use_reloader=False)'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              logs[port] = tempfile.TemporaryFile(mode='w+t')
+              p = subprocess.Popen([sys.executable, '-c', f'import app; app.app.run(host="127.0.0.1",port={port},debug=False,use_reloader=False)'], env=env, stdout=subprocess.DEVNULL, stderr=logs[port])
               processes[port] = p
               for _ in range(90):
                   try:
@@ -83,6 +85,12 @@ jobs:
               p.terminate()
               try: p.wait(timeout=10)
               except subprocess.TimeoutExpired: p.kill(); p.wait()
+              f=logs.pop(port); f.seek(0)
+              from collections import Counter
+              import re
+              # Emit only exception class and fixed, sanitized adapter categories.
+              counts=Counter(re.findall(r'Unhandled exception type: ([A-Za-z0-9_]+)',f.read()))
+              print('server exception counts',port,dict(counts)); f.close()
 
           def request(port, path, token=a, body=None, key=None):
               headers = {'Accept':'application/json'}
@@ -141,7 +149,7 @@ jobs:
                   with concurrent.futures.ThreadPoolExecutor(max_workers=30) as pool:
                       results=list(pool.map(hold,range(30)))
                   hold_ids.extend(r['holdId'] for s,r in results if s==201)
-                  evidence['race']={'attempts':30,'elapsedMs':round((time.monotonic()-begin)*1000),'statuses':[s for s,_ in results]}
+                  evidence['race']={'attempts':30,'elapsedMs':round((time.monotonic()-begin)*1000),'statuses':[s for s,_ in results],'codes':[r.get('code',r.get('errorType','')) for s,r in results]}
                   check('exactly one winner and 29 conflicts',sorted(s for s,_ in results)==[201]+[409]*29)
                   winner=next(i for i,(s,_) in enumerate(results) if s==201)
                   check('all 29 conflicts explicitly NOT_AVAILABLE',all(r.get('code')=='NOT_AVAILABLE' for s,r in results if s==409))

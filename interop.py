@@ -158,10 +158,12 @@ def attach(api_bp, deps):
     def lapse_holds():
         """Expire lapsed holds and erase customer data from holds that did not become reservations."""
         expire_stale()
-        db().execute(
-            "UPDATE bookings SET name='', email='', phone='' WHERE source LIKE 'interop:%' "
-            "AND status IN ('EXPIRED','CANCELLED') AND (name!='' OR email!='' OR phone!='')")
-        db().commit()
+        conn = db()
+        stale = ("source LIKE 'interop:%' AND status IN ('EXPIRED','CANCELLED') "
+                 "AND (name!='' OR email!='' OR phone!='')")
+        if conn.execute("SELECT 1 FROM bookings WHERE "+stale+" LIMIT 1").fetchone():
+            conn.execute("UPDATE bookings SET name='', email='', phone='' WHERE "+stale)
+            conn.commit()
 
     def hold_row(partner, hold_id):
         return db().execute('SELECT * FROM bookings WHERE code=? AND source=?', (hold_id, 'interop:' + partner)).fetchone()
