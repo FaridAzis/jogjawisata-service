@@ -4,7 +4,7 @@ No live provider data, no production writes, no fake provider responses.
 """
 import os
 import sqlite3
-from datetime import date,timedelta
+from datetime import date,timedelta,datetime,timezone
 from secrets import token_hex
 
 assert not os.environ.get('VERCEL') and not os.environ.get('TURSO_DATABASE_URL') and not os.environ.get('TURSO_AUTH_TOKEN')
@@ -61,11 +61,17 @@ def run():
     order=result.json['order']
     assert order['allocatedTotal']==order['totalPrice']==ticket.json['total']+room['totalPrice']+offer['totalPrice']
     assert order['pendingAllocation']==0
+    receipts={}
     for peer,selected in [('hotel',room),('transport',offer)]:
         item=lines[peer]
         assert item['paymentState']=='paid' and item['voucher']['code']
         persisted=addons._call(peer,'GET','/holds/'+item['holdId'])
-        assert persisted.get('payment')=={'method':'simulated','reference':order['paymentReference'],'amount':selected['totalPrice']}
+        receipt=persisted.get('payment')
+        assert isinstance(receipt,dict) and set(receipt)=={'method','reference','amount','paidAt'}, (peer,'payment schema mismatch')
+        assert {k:receipt[k] for k in ('method','reference','amount')}=={'method':'simulated','reference':order['paymentReference'],'amount':selected['totalPrice']}
+        assert isinstance(receipt['paidAt'],str) and receipt['paidAt'].endswith('Z')
+        assert datetime.fromisoformat(receipt['paidAt'].replace('Z','+00:00')).utcoffset()==timedelta(0)
+        receipts[peer]=receipt
         assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
     def assert_stock():
         for peer,selected in [('hotel',room),('transport',offer)]:
@@ -76,6 +82,8 @@ def run():
     replay=c.post(base+'/checkout',json=payload,headers=auth)
     assert replay.status_code==200 and replay.json['addons']==result.json['addons']
     assert replay.json['order']['paymentReference']==order['paymentReference']
+    for peer,item in lines.items():
+        assert addons._call(peer,'GET','/holds/'+item['holdId'])['payment']==receipts[peer], (peer,'receipt changed after replay')
     assert_stock()
     print('PASS actual three-service origin checkout, common payment reference, exact allocation, both vouchers, stock and replay')
     # Contract 0.2 release cannot undo a confirmed paid reservation.
@@ -88,6 +96,7 @@ def run():
             raise AssertionError(peer+' accepted release of a confirmed hold')
         persisted=addons._call(peer,'GET','/holds/'+item['holdId'])
         assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
+        assert persisted['payment']==receipts[peer], (peer,'receipt changed after rejected release')
     for route,body in [('/cancel',{}),('/refund',{}),('/addons/refund',{'itemIds':[lines['hotel']['itemId']],'consent':True})]:
         denied=c.post(base+route,json=body,headers=auth)
         assert denied.status_code==409, (route,denied.status_code)
