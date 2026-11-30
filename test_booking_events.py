@@ -188,6 +188,26 @@ class TestBookingEventFeed(unittest.TestCase):
                 self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
                 self.assertEqual(booking_events.event_sync_delay(30),900000)
 
+    def test_scheduler_success_does_not_skip_next_two_minute_slot(self):
+        now=1200000
+        clock=lambda:now
+        page={'events':[],'nextCursor':0,'hasMore':False}
+        def read(*args,**kwargs):
+            nonlocal now
+            now+=5000
+            return page
+        with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'staging','BOOKING_EVENT_HOTEL_TOKEN':self.token,
+                                   'BOOKING_EVENT_TRANSPORT_TOKEN':'','BOOKING_EVENT_SYNC_ENABLED':'true'}):
+            with patch.object(booking_events,'_read_page',side_effect=read) as mock_read:
+                self.assertEqual(booking_events.scheduled_sync(self.conn,clock=clock)['peers']['hotel']['syncState'],'current')
+                row=self.conn.execute("SELECT next_attempt_ms FROM booking_event_sync_state WHERE scope='staging' AND provider='hotel'").fetchone()
+                self.assertEqual(row['next_attempt_ms'],1320000)
+                now=1319999
+                self.assertEqual(booking_events.scheduled_sync(self.conn,clock=clock)['peers']['hotel']['status'],'deferred')
+                now=1320000
+                self.assertEqual(booking_events.scheduled_sync(self.conn,clock=clock)['peers']['hotel']['syncState'],'current')
+                self.assertEqual(mock_read.call_count,2)
+
     def test_canonical_event_schema_is_distinct_from_legacy(self):
         e={'eventId':'hotel:1','sequence':1,'provider':'hotel','type':'booking.changed',
            'resourceId':'R1','visitDate':'2027-01-01','quantity':1,'schemaVersion':'1',

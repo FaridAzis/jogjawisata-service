@@ -476,7 +476,7 @@ def scheduled_sync(connection, *, clock=None, providers=('hotel','transport'), f
             connection.execute("""UPDATE booking_event_sync_state SET failures=?,next_attempt_ms=?,lease_id=NULL,
                 last_success_ms=CASE WHEN ? THEN ? ELSE last_success_ms END,sync_state=?
                 WHERE scope=? AND provider=? AND lease_id=?""",
-                (failures,finished+event_sync_delay(failures),int(ok),finished,state,scope,peer,lease))
+                (failures,(at//120000+1)*120000 if ok else finished+event_sync_delay(failures),int(ok),finished,state,scope,peer,lease))
             connection.commit()
             results[peer]={**result,'syncState':state}
         except Exception:
