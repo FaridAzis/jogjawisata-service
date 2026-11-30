@@ -164,6 +164,22 @@ class TestBookingEventFeed(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
 
 
+    def test_canonical_event_schema_is_distinct_from_legacy(self):
+        e={'eventId':'hotel:1','sequence':1,'provider':'hotel','type':'booking.changed',
+           'resourceId':'R1','visitDate':'2027-01-01','quantity':1,'schemaVersion':'1',
+           'status':'cancelled','previousStatus':'reserved','paymentState':'partially_refunded',
+           'occurredAt':'2026-11-29T06:00:00.000Z','customerName':'private'}
+        cleaned=booking_events._clean_event(e,'hotel',0)
+        self.assertEqual(cleaned['schemaVersion'],'1')
+        self.assertEqual(cleaned['paymentState'],'partially_refunded')
+        self.assertNotIn('customerName',cleaned)
+        for invalid in ({'schemaVersion':'2'},{'status':'confirmed'},{'paymentState':'reserved'}):
+            with self.assertRaises(ValueError):
+                booking_events._clean_event({**e,**invalid},'hotel',0)
+        legacy={**e,'status':'confirmed','previousStatus':None,'paymentState':'unpaid'}
+        del legacy['schemaVersion']
+        self.assertEqual(booking_events._clean_event(legacy,'hotel',0)['status'],'confirmed')
+
     def test_concurrent_event_replay_rejects_conflict_without_partial_page(self):
         import json
         def event(seq, status='confirmed'):

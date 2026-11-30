@@ -244,10 +244,13 @@ def _clean_event(event, peer, after):
     resource = event.get('resourceId')
     if not isinstance(resource,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',resource):
         raise ValueError('Invalid resource')
+    versioned = 'schemaVersion' in event
+    if versioned and event['schemaVersion'] != '1': raise ValueError('Unsupported event schema')
     quantity = event.get('quantity')
-    if type(quantity) is not int or not 1<=quantity<=10000:
+    if type(quantity) is not int or not 1<=quantity<=(9007199254740991 if versioned else 10000):
         raise ValueError('Invalid quantity')
     clean = {k:event[k] for k in ('eventId','sequence','provider','type','resourceId','quantity')}
+    if versioned: clean['schemaVersion']='1'
     for k in ('visitDate','endDate','previousDate'):
         value=event.get(k)
         if value is None and k!='visitDate': continue
@@ -257,7 +260,8 @@ def _clean_event(event, peer, after):
     for k in ('status','previousStatus','paymentState'):
         value=event.get(k)
         if value is None and k!='status': continue
-        if value not in ('recorded','contacted','confirmed','checked_in','checked_out','cancelled','unpaid','paid','refunded','pending','PENDING','PAID','CANCELLED','EXPIRED','REFUNDED','RESCHEDULE_PENDING','PENDING_RESCHEDULE','RESCHEDULED'):
+        allowed = (('unpaid','paid','failed','refunded','partially_refunded','not_applicable') if k=='paymentState' else ('awaiting_payment','reserved','released','expired','cancelled')) if versioned else ('recorded','contacted','confirmed','checked_in','checked_out','cancelled','unpaid','paid','refunded','pending','PENDING','PAID','CANCELLED','EXPIRED','REFUNDED','RESCHEDULE_PENDING','PENDING_RESCHEDULE','RESCHEDULED')
+        if value not in allowed:
             raise ValueError('Invalid state')
         clean[k]=value
     stamp=event.get('occurredAt')
