@@ -11,11 +11,13 @@ assert not os.environ.get('VERCEL') and not os.environ.get('TURSO_DATABASE_URL')
 assert os.path.isabs(os.environ['DB_PATH'])
 token=os.environ['QA_TOKEN']
 event=os.environ['QA_EVENT']
+reader=os.environ['QA_EVENT_WISATA_READER']
+assert reader!=event
 os.environ.update(SECRET_KEY=token_hex(32),ADMIN_PASSWORD='',ADMIN_TOKEN=token_hex(32),
     ADDON_ENABLED='true',ADDON_ALLOW_LOCAL='1',ADDON_HOTEL_URL='http://127.0.0.1:8781',
     ADDON_TRANSPORT_URL='http://127.0.0.1:8782',ADDON_HOTEL_TOKEN=token,ADDON_TRANSPORT_TOKEN=token,
     BOOKING_EVENT_SCOPE='staging',BOOKING_EVENT_HOTEL_TOKEN=event,BOOKING_EVENT_TRANSPORT_TOKEN=event,
-    BOOKING_EVENT_FEED_KEYS='hotel:'+event)
+    BOOKING_EVENT_FEED_KEYS='hotel:'+reader)
 import app as wisata
 import addons
 import booking_events
@@ -176,7 +178,8 @@ def run():
         assert booking_events.sync_catalog_peer(db,'transport')['received']==1
     assert_stock()
     print('PASS actual Hotel catalogue and Transport staff stock invalidations -> Wisata scoped inbox and authoritative offers')
-    feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event})
+    assert c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event}).status_code==401
+    feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+reader})
     assert feed.status_code==200 and any(e['status']=='PAID' and e['resourceId']==str(dest) for e in feed.json['events'])
     print('PASS actual Hotel and Transport HTTP event feeds -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
     print('LIMIT: pre-confirm hold event coverage and reverse consumer paths not established; no remote HTTPS acceptance')
