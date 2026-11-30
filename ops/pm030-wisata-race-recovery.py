@@ -82,12 +82,12 @@ try:
     try:
         conn.execute("""UPDATE bookings SET status=CASE WHEN status='PENDING' THEN 'CANCELLED' ELSE status END,
           name='',email='',phone='',expires_at=NULL,updated_at=?
-          WHERE id=? AND code=? AND destination_id=? AND source='interop:hotel' AND external_ref=?
+          WHERE code=? AND destination_id=? AND source='interop:hotel' AND external_ref=?
           AND status IN ('PENDING','EXPIRED','CANCELLED') AND payment_reference IS NULL AND paid_at IS NULL
-          AND user_id IS NULL AND qty=1""",(datetime.now().isoformat(timespec='seconds'),row['id'],code,resource,ref))
+          AND user_id IS NULL AND qty=1""",(datetime.now().isoformat(timespec='seconds'),code,resource,ref))
         conn.commit()
     finally: conn.close()
-    result=query('SELECT status,name,email,phone,payment_reference,paid_at FROM bookings WHERE id=? AND code=?',(row['id'],code))
+    result=query('SELECT status,name,email,phone,payment_reference,paid_at FROM bookings WHERE code=?',(code,))
     check('exact synthetic unpaid fixture released or expired and scrubbed',len(result)==1 and result[0]['status'] in ('CANCELLED','EXPIRED') and all(result[0][k]=='' for k in ('name','email','phone')) and not result[0]['payment_reference'] and not result[0]['paid_at'])
     check('stock restored in authoritative database',query("""SELECT daily_quota-(SELECT COALESCE(SUM(qty),0) FROM bookings WHERE destination_id=d.id AND visit_date=? AND (status='PAID' OR (status='PENDING' AND expires_at>?))) n FROM destinations d WHERE id=?""",(row['visit_date'],datetime.now().isoformat(timespec='seconds'),resource))[0]['n']==1)
     e['cleaned']=True
