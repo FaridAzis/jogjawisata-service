@@ -278,6 +278,15 @@ class TestBookingEventFeed(unittest.TestCase):
         with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production'}):
             self.assertEqual(booking_events.revisions(self.conn),{'hotel':0,'transport':0})
 
+    def test_vercel_cron_rejects_reused_reader_and_partner_secret(self):
+        path='/api/v1/internal/booking-events/cron'
+        secret='fixture-shared-secret-012345678901234'
+        headers={'Authorization':'Bearer '+secret}
+        with patch.dict(os.environ,{'CRON_SECRET':secret,'PARTNER_KEYS':'hotel:'+secret}):
+            self.assertEqual(self.client.get(path,headers=headers).status_code,401)
+        with patch.dict(os.environ,{'CRON_SECRET':secret,'BOOKING_EVENT_FEED_KEYS':'hotel:'+secret}):
+            self.assertEqual(self.client.get(path,headers=headers).status_code,401)
+
     def test_vercel_cron_requires_separate_secret_and_opt_in(self):
         secret='cron-fixture-only-secret-123456789'
         path='/api/v1/internal/booking-events/cron'

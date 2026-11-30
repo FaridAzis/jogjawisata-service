@@ -29,7 +29,7 @@ jobs:
       - run: |
           (cd canonical/tools && npm ci --no-audit --no-fund)
           pip install -r wisata/requirements.txt
-      - name: Test final contract with isolated paid and legacy cancellation
+      - name: Test final contract with event feed and isolated paid and legacy cancellation
         shell: bash
         run: |
           set -euo pipefail
@@ -47,7 +47,9 @@ jobs:
           # Fixture-only filesystem persistence; not proof of remote durability.
           export INTEROP_DURABLE_STORAGE=true INTEROP_CANCEL_ENABLED=true
           unset TURSO_DATABASE_URL TURSO_AUTH_TOKEN VERCEL
+          EVENT_READER=local-fixture-event-reader-0123456789
           export PARTNER_KEYS="hotel:$TOKEN_A,transport:$TOKEN_B"
+          export BOOKING_EVENT_CANONICAL_ENABLED=true BOOKING_EVENT_FEED_KEYS="hotel:$EVENT_READER"
           export INTEROP_OFFER_SIGNING_KEY=local-only-contract-signing-key-0123456789
           export SECRET_KEY=local-only-contract-session-key-0123456789
           cd "$ROOT/wisata"
@@ -61,8 +63,10 @@ jobs:
           done
           if [ "$READY" -ne 1 ]; then cat "$STATE/server.log"; exit 1; fi
           cd "$ROOT/canonical"
-          curl -fsS -H "Authorization: Bearer $TOKEN_A" http://127.0.0.1:8787/api/v1/interop/capabilities | python -c 'import json,sys; c=json.load(sys.stdin); assert c["durableStorage"] is True and c["cancelSupported"] is True and c["paymentSupported"] is True'
-          node tools/interop-contract-check.mjs --base http://127.0.0.1:8787 --fixture --staging-ack http://127.0.0.1:8787 --token "$TOKEN_A" --token2 "$TOKEN_B" --entity tourist_attraction --region diy:kabupaten-sleman --confirm | tee "$ROOT/contract-final.txt"
+          curl -fsS -H "Authorization: Bearer $TOKEN_A" http://127.0.0.1:8787/api/v1/interop/capabilities | python -c 'import json,sys; c=json.load(sys.stdin); assert c["durableStorage"] is True and c["cancelSupported"] is True and c["paymentSupported"] is True and c["bookingEvents"] is True'
+          node tools/interop-contract-check.mjs --base http://127.0.0.1:8787 --fixture --staging-ack http://127.0.0.1:8787 --token "$TOKEN_A" --token2 "$TOKEN_B" --event-token "$EVENT_READER" --entity tourist_attraction --region diy:kabupaten-sleman --confirm | tee "$ROOT/contract-final.txt"
+          grep -F "PASS  11 event page 0" "$ROOT/contract-final.txt"
+          grep -F "0 failed, 0 skipped" "$ROOT/contract-final.txt"
           grep -F "PASS  13 empty-confirm cancellation reconciles via GET" "$ROOT/contract-final.txt"
           grep -F "PASS  13 reserved cancellation reconciles via GET" "$ROOT/contract-final.txt"
       - uses: actions/upload-artifact@v4

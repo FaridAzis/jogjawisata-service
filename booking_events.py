@@ -240,7 +240,12 @@ def register(blueprint, database, staff_authorized=lambda: False):
     def vercel_event_cron():
         secret=os.getenv('CRON_SECRET','')
         header=request.headers.get('Authorization','')
-        if not 32<=len(secret)<=256 or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode()):
+        other = {item.split(':', 1)[1].strip() for name in ('PARTNER_KEYS','BOOKING_EVENT_FEED_KEYS')
+                 for item in os.getenv(name,'').split(',') if ':' in item}
+        other.update(value for name,value in os.environ.items()
+                     if name != 'CRON_SECRET' and name.endswith(('_TOKEN','_SECRET','_PASSWORD','_SIGNING_KEY')))
+        if (not 32<=len(secret)<=256 or secret in other or any(c.isspace() for c in secret)
+                or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode())):
             return jsonify(code='UNAUTHORIZED',message='Cron credential required'),401
         conn=database()
         response=scheduled_sync(conn)
