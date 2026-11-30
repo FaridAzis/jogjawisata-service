@@ -161,3 +161,51 @@ class TestProductionSafety(unittest.TestCase):
                 self.assertIsNone(identity())
             with patch.object(app,'STAGING_RUNTIME',False):
                 self.assertIsNone(identity())
+
+
+    def test_expiring_hold_qa_exact_scope_and_distinct_identity(self):
+        a, b = 'A'*48, 'B'*48
+        digest = lambda k: app.hashlib.sha256(k.encode()).hexdigest()
+        target = 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+        host = 'https://jogjawisata-interop-staging.vercel.app'
+        fixture = {'VERCEL_ENV':'production','WISATA_STAGING_ONLY':'true','BOOKING_EVENT_SCOPE':'staging',
+                   'INTEROP_CANCEL_ENABLED':'false',
+                   'WISATA_STAGING_HOLD_QA_A_SHA256':digest(a),'WISATA_STAGING_HOLD_QA_B_SHA256':digest(b),
+                   'WISATA_STAGING_HOLD_QA_EXPIRES_AT':'1800000600'}
+        body = {'externalRef':'QA-'+digest(a)[:24], 'quantity':1, 'customer':{
+            'name':'Dummy QA','email':'qa-dummy@example.test','phone':'081234567890'}}
+        def identity(path='/api/v1/interop/capabilities',method='GET',key=a,data=None,base=host):
+            with app.app.test_request_context(path,method=method,base_url=base,
+                    headers={'Authorization':'Bearer '+key},json=data):
+                return app.current_partner()
+        with patch.object(app,'IS_VERCEL',True), patch.object(app,'STAGING_RUNTIME',True), \
+             patch.object(app.db_turso,'TURSO_DATABASE_URL',target), \
+             patch.object(app.db_turso,'is_turso_configured',return_value=True), \
+             patch.object(app.time,'time',return_value=1800000000), patch.dict('os.environ',fixture,clear=True):
+            self.assertEqual(identity(),'qa-hold-'+digest(a)[:24])
+            self.assertEqual(identity(key=b),'qa-hold-'+digest(b)[:24])
+            self.assertEqual(identity('/api/v1/interop/holds','POST',data=body),identity())
+            self.assertEqual(identity('/api/v1/interop/holds/WJ-ABCDEFGH/release','POST'),identity())
+            self.assertEqual(identity('/api/v1/interop/holds/WJ-ABCDEFGH',key=b),identity(key=b))
+            self.assertIsNone(identity('/api/v1/interop/holds','POST',key=b,data=body))
+            self.assertIsNone(identity('/api/v1/interop/holds/WJ-ABCDEFGH/release','POST',key=b))
+            self.assertIsNone(identity('/api/v1/interop/holds','POST',data=dict(body,externalRef='other')))
+            self.assertIsNone(identity('/api/v1/interop/holds','POST',data=dict(body,quantity=2)))
+            for path, method in [('/api/v1/interop/holds/WJ-ABCDEFGH/confirm','POST'),
+                                  ('/api/v1/interop/holds/WJ-ABCDEFGH/cancel','POST'),
+                                  ('/api/v1/interop/booking-events','GET'),('/api/v1/partner/bookings','GET'),
+                                  ('/api/v1/interop/log','GET'),('/api/interop/capabilities','GET')]:
+                self.assertIsNone(identity(path,method))
+            self.assertIsNone(identity(base='https://example.invalid'))
+            self.assertIsNone(identity(key='C'*48))
+            for extra in ({'WISATA_STAGING_HOLD_QA_EXPIRES_AT':'1799999999'},
+                          {'WISATA_STAGING_HOLD_QA_EXPIRES_AT':'1800001801'},
+                          {'WISATA_STAGING_HOLD_QA_B_SHA256':digest(a)},
+                          {'BOOKING_EVENT_SCOPE':'production'},{'INTEROP_CANCEL_ENABLED':'true'},
+                          {'VERCEL_ENV':'preview'},{'WISATA_STAGING_ONLY':'false'}):
+                with patch.dict('os.environ',extra):
+                    self.assertIsNone(identity())
+            with patch.object(app.db_turso,'TURSO_DATABASE_URL','libsql://other.example.invalid'):
+                self.assertIsNone(identity())
+            with patch.object(app,'STAGING_RUNTIME',False):
+                self.assertIsNone(identity())

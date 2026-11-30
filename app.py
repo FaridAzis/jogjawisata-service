@@ -314,6 +314,47 @@ def _staging_readonly_qa(token):
     return hmac.compare_digest(hashlib.sha256(token.encode('ascii')).hexdigest(), digest)
 
 
+def _staging_hold_qa(token):
+    # Unique, expiring identities restricted to unpaid QA holds. No confirm,
+    # cancellation, event feed, legacy, or admin access; no existing keys used.
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and os.getenv('INTEROP_CANCEL_ENABLED') == 'false'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()
+            and request.host == 'jogjawisata-interop-staging.vercel.app'):
+        return None
+    expires = os.getenv('WISATA_STAGING_HOLD_QA_EXPIRES_AT', '')
+    if not re.fullmatch(r'[0-9]{10}', expires) or not 0 < int(expires) - time.time() <= 1800:
+        return None
+    if not re.fullmatch(r'[A-Za-z0-9_-]{48}', token):
+        return None
+    a = os.getenv('WISATA_STAGING_HOLD_QA_A_SHA256', '')
+    b = os.getenv('WISATA_STAGING_HOLD_QA_B_SHA256', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', a) or not re.fullmatch(r'[0-9a-f]{64}', b) or a == b:
+        return None
+    digest = hashlib.sha256(token.encode('ascii')).hexdigest()
+    if hmac.compare_digest(digest, a):
+        role = 'a'
+    elif hmac.compare_digest(digest, b):
+        role = 'b'
+    else:
+        return None
+    path, method = request.path, request.method
+    allowed = method == 'GET' and (path in ('/api/v1/interop/capabilities', '/api/v1/interop/offers')
+        or re.fullmatch(r'/api/v1/interop/holds/WJ-[A-Z0-9]{8}', path))
+    if role == 'a' and method == 'POST':
+        if re.fullmatch(r'/api/v1/interop/holds/WJ-[A-Z0-9]{8}/release', path):
+            allowed = True
+        elif path == '/api/v1/interop/holds':
+            body = request.get_json(silent=True)
+            allowed = isinstance(body, dict) and body.get('externalRef') == 'QA-' + a[:24] and body.get('quantity') == 1 and body.get('customer') == {
+                'name': 'Dummy QA', 'email': 'qa-dummy@example.test', 'phone': '081234567890'}
+    return 'qa-hold-' + digest[:24] if allowed else None
+
+
 def current_partner():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
@@ -328,7 +369,7 @@ def current_partner():
             return partner
     if _staging_readonly_qa(token):
         return 'qa-readonly'
-    return None
+    return _staging_hold_qa(token)
 
 def check_partner_rate_limit(partner_name):
     now = time.time()
