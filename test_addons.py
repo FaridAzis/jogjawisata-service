@@ -764,3 +764,16 @@ class TestScheduledBasketRecovery(unittest.TestCase):
             count=provider.call_count
             self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['deadline_ms'])['processed'],0)
             self.assertEqual(provider.call_count,count)
+
+
+    def test_expired_recovery_escalates_without_provider_mutation_or_refund(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        basket_checkout.install(c)
+        c.execute("INSERT INTO basket_orders VALUES('OVERDUE','fp','PREPARING','unpaid','PAY-OVERDUE','simulated',100,400,NULL,'now')")
+        c.execute("UPDATE basket_orders SET state='UNKNOWN',payment_state='paid'");c.commit()
+        deadline=c.execute('SELECT deadline_ms FROM basket_recovery').fetchone()[0]
+        with mock.patch.dict(os.environ,{'BASKET_RECOVERY_ENABLED':'true','BOOKING_EVENT_SCOPE':'staging'}),mock.patch.object(addons,'_call') as provider:
+            self.assertEqual(basket_checkout.scheduled_recovery(c,lambda:'now',clock=lambda:deadline)['processed'],0)
+            self.assertEqual(c.execute('SELECT state FROM basket_recovery').fetchone()[0],'manual_required')
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_refunds').fetchone()[0],0)
+            provider.assert_not_called()
