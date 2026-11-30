@@ -1,6 +1,6 @@
 # Pemetaan status JogjaWisata
 
-Usulan untuk review pemilik sistem dan PM berdasarkan interop.py, basket_checkout.py, addons.py dan booking_events.py. Acuan keputusan PM 30 November 2026 dan PR JogjaTrip #43 commit 07a066190dbd2339092a1ba0ec4496a8cbdbe48c. Penyedia tetap mengumumkan 0.2.0.
+Usulan untuk review pemilik sistem dan PM berdasarkan interop.py, basket_checkout.py, addons.py dan booking_events.py. Acuan keputusan PM 30 November 2026 dan PR JogjaTrip #43 commit 2b6e8f2f830761bbcf41d06a920dc1f538a052c1. Penyedia tetap mengumumkan 0.2.0.
 
 | Dimensi | Bukti lokal | Proyeksi dan batas |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ Usulan untuk review pemilik sistem dan PM berdasarkan interop.py, basket_checkou
 | refundState | basket_refunds berisi satu entri per baris yang dikembalikan | none tanpa pengajuan, done bila entri refund final ada. Respons lama memakai refunded pada refundState baris dan partially_refunded pada refundState induk. |
 | syncState | booking_events.py menyimpan event dan cursor per pembaca | Cursor saja tidak cukup untuk menyatakan current. Penentuan current, lagging dan failed membutuhkan hasil penarikan, waktu sukses dan kegagalan yang tercatat. |
 
-Persetujuan pemetaan, pengumuman schemaVersion 1, pembatalan reservasi berbayar dan bukti integrasi staging masih terbuka.
+Persetujuan pemetaan, pengumuman schemaVersion 1 dan bukti integrasi staging masih terbuka; jurnal pembatalan berbayar sudah tersedia di kandidat, dengan flag default off.
 
 ## Candidate runtime projection
 
@@ -20,3 +20,7 @@ Origin responses preserve legacy fields and add orderStatus, order.canonical and
 
 ### Candidate cancellation wire and receipt
 With `INTEROP_CANCEL_ENABLED=false`, the historical 0.2 empty-confirm ticket projection remains unchanged (`paid` without a receipt); this is not proof of payment. With the new cancellation feature explicitly enabled after the PM consumer gate, an unreceipted reserved ticket projects `not_applicable`, matching CANCEL/replay/GET with zero refund. Paid cancellations retain the original simulated receipt and `paidAt` in GET; `refundAmount` is the journal amount, not a derived guess. No production flag or contract advertisement is changed.
+
+### Final 0.3 reconciliation gate
+
+Final contract head `2b6e8f2` requires GET after successful CANCEL to return the persisted refundAmount, including zero, with historical receipt when paid. Origin refund proof rejects missing, mismatched or unsafe integer amounts (maximum 9007199254740991 IDR). Legacy unpaid cancellation creates no fictional refund or reversal; RELEASE remains a distinct operation. Source inspection and local regression are not remote acceptance. Verify original receipt, hold identity, replay, policy, events and allocation in isolated staging before activation.
