@@ -393,24 +393,23 @@ def checkout(conn,code,requests,method,customer,now):
             if not _paid_proof(d,row,reference):
                 raise addons.Unknown('unverified paid confirmation')
             _record_confirm(conn,code,row,d,owner)
-        except addons.Rejected as e:
-            _item_update(conn,code,item,owner,state='CONFIRM_FAILED',error_code=e.code)
-            _finish(conn,code,owner,'PARTIAL',now())
-            return result(conn,code),None
-        except addons.Unknown:
+        except (addons.Rejected,addons.Unknown):
             try:
                 d=addons._call(p,'GET','/holds/'+hid)
-                # A status GET must match the complete provider hold identity.
                 if (d.get('provider')==p and d.get('externalRef')==_ref(code,item)
                         and _paid_proof(d,row,reference)):
                     _record_confirm(conn,code,row,d,owner)
                     continue
+                if _terminal_unpaid(d,row,code,row['expected_total']):
+                    _item_update(conn,code,item,owner,state='CONFIRM_FAILED',payment_state='unpaid',error_code='HOLD_NOT_ACTIVE')
+                    continue
             except (addons.Unknown,addons.Rejected):
                 pass
             _item_update(conn,code,item,owner,state='CONFIRM_UNKNOWN',error_code='OUTCOME_UNKNOWN')
-            _finish(conn,code,owner,'UNKNOWN',now())
-            return result(conn,code),None
-    _finish(conn,code,owner,'CONFIRMED',now())
+        # Continue processing the other already-paid holds.
+    outcomes=items(conn,code)
+    state='CONFIRMED' if all(i['state']=='CONFIRMED' for i in outcomes) else 'UNKNOWN' if any(i['state']=='CONFIRM_UNKNOWN' for i in outcomes) else 'PARTIAL'
+    _finish(conn,code,owner,state,now())
     return result(conn,code),None
 
 def reconcile(conn,code,now):

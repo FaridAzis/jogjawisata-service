@@ -236,13 +236,23 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(r.status_code, 409)
         self.assertEqual(self.fake.calls, [])
 
-    def test_07_confirm_refused_after_payment_is_partial_never_cancelled(self):
+    def test_07_confirm_refused_without_terminal_proof_remains_unknown_never_cancelled(self):
         self.fake.confirm_fail['transport'] = (409, 'HOLD_EXPIRED')
         code = self.booking()
         j = self.checkout(code).get_json()
-        self.assertEqual(j['status'], 'PARTIAL')
+        self.assertEqual(j['status'], 'UNKNOWN')
         self.assertEqual(self.status(code), 'PAID')
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/release') and c[0] == 'hotel'], 'confirmed hotel is not released')
+
+    def test_07b_first_failed_confirmation_does_not_abandon_other_paid_hold(self):
+        self.fake.confirm_fail['hotel']='timeout'
+        code=self.booking()
+        j=self.checkout(code).json
+        self.assertEqual(j['status'],'UNKNOWN')
+        self.assertEqual(j['orderStatus'],'pending_confirmation')
+        self.assertEqual(next(x for x in j['addons'] if x['provider']=='hotel')['state'],'CONFIRM_UNKNOWN')
+        self.assertEqual(next(x for x in j['addons'] if x['provider']=='transport')['state'],'CONFIRMED')
+        self.assertEqual(len([x for x in self.fake.calls if x[2].endswith('/confirm')]),2)
 
     def test_08_unrecorded_payment_is_not_trusted(self):
         self.fake.confirm_fail['hotel'] = 'unrecorded'
@@ -546,7 +556,7 @@ class AddonCheckout(unittest.TestCase):
         self.fake.confirm_fail['transport']=(409,'HOLD_EXPIRED')
         code=self.booking()
         first=self.checkout(code).json
-        self.assertEqual(first['status'],'PARTIAL')
+        self.assertEqual(first['status'],'UNKNOWN')
         line=next(x for x in first['addons'] if x['provider']=='transport')
         hotel=next(x for x in first['addons'] if x['provider']=='hotel')
         path=f'/api/v1/bookings/{code}/addons/refund'
