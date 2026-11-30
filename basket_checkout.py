@@ -61,6 +61,11 @@ SCHEMA = (
         attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending'
         CHECK(state IN ('pending','done','manual_required'))
     )""",
+    """CREATE TABLE IF NOT EXISTS basket_review_history (
+       booking_code TEXT NOT NULL, prior_reference TEXT PRIMARY KEY, new_reference TEXT NOT NULL UNIQUE,
+       order_snapshot TEXT NOT NULL, item_snapshot TEXT NOT NULL, created_at TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS basket_review_history_code ON basket_review_history(booking_code)""",
     """CREATE INDEX IF NOT EXISTS basket_recovery_due ON basket_recovery(state,next_attempt_ms)""",
     """CREATE TRIGGER IF NOT EXISTS basket_recovery_start_v1 AFTER UPDATE OF payment_state ON basket_orders
         WHEN OLD.payment_state='unpaid' AND NEW.payment_state='paid' BEGIN
@@ -88,10 +93,16 @@ def items(conn,code):
 def linked(conn,code):
     return bool(order(conn,code) or conn.execute('SELECT 1 FROM addon_orders WHERE booking_code=? LIMIT 1',(code,)).fetchone())
 
+def review_enabled():
+    return os.getenv('BASKET_REVIEW_RETRY_ENABLED','')=='true' and os.getenv('INTEROP_CORRELATION_ENABLED','')=='true'
+
+def review_safe(conn,code,row):
+    return bool(row and row['state']=='REVIEW_REQUIRED' and row['payment_state']=='unpaid' and not row['owner'] and all(x['state'] in ('RELEASED','HOLD_FAILED') for x in items(conn,code)))
+
 def safe_to_cancel(conn,code):
     row=order(conn,code)
     if row:
-        return row['state']=='REVIEW_REQUIRED' and row['payment_state']=='unpaid' and not row['owner']
+        return review_safe(conn,code,row)
     return not linked(conn,code)
 
 def _id(provider,offer):
@@ -121,6 +132,7 @@ def _public_item(row):
     paid=row['payment_state']=='paid'
     return {'itemId':row['item_id'],'provider':row['provider'],'state':row['state'],
             'holdId':row['hold_id'],'totalPrice':row['expected_total'],
+            **({'observedTotalPrice':row['held_total']} if row['held_total'] is not None and row['held_total']!=row['expected_total'] else {}),
             'voucher':json.loads(row['voucher']) if paid and row['state']=='CONFIRMED' and row['voucher'] else None,
             'paymentState':'paid' if paid else 'unpaid' if row['state'] in ('HELD','RELEASED','HOLD_FAILED','NOT_STARTED') else (row['payment_state'] or 'unknown'),
             'settlementState':'allocated' if paid and row['state']=='CONFIRMED' else 'pending',
@@ -181,7 +193,8 @@ def result(conn,code):
         'netPaidTotal':row['total']-refunded if row['payment_state']=='paid' else 0,
         'settlementState':'reversed' if primary and primary['state']=='done' else 'allocated' if row['state']=='CONFIRMED' else 'pending',
         'primaryCancellation':({'state':primary['state'],'refundAmount':primary['refund_amount'],'paymentState':primary['payment_state'],'reference':primary['reference'],'errorCode':primary['error_code']} if primary else None),
-        'processing':bool(row['owner']),'recoveryAvailable':not row['owner'] or _stale(row)},'addons':lines}
+        'processing':bool(row['owner']),'recoveryAvailable':not row['owner'] or _stale(row),
+        **({'reviewToken':row['payment_reference']} if review_enabled() and review_safe(conn,code,row) else {})},'addons':lines}
 
 def _stamp():
     return datetime.now().isoformat(timespec='seconds')
@@ -241,18 +254,30 @@ def _recover_claim(conn,code,*,refund_expected_state=None):
         conn.rollback()
         raise
 
-def _prepare(conn,code,requests,method,customer,now):
+def _prepare(conn,code,requests,method,customer,now,retry_from=None):
     canonical=sorted(requests,key=lambda x:(x['provider'],x['offerId']))
     fingerprint=_hash(method,canonical,customer)
     owner=secrets.token_hex(16)
     conn.execute('BEGIN IMMEDIATE')
     try:
         existing=order(conn,code)
+        retry=False
         if existing:
-            conn.rollback()
-            if existing['fingerprint']!=fingerprint:
-                return None,'BASKET_CONFLICT'
-            return None,None
+            if retry_from is None:
+                conn.rollback()
+                if existing['fingerprint']!=fingerprint:return None,'BASKET_CONFLICT'
+                return None,None
+            archived=conn.execute('SELECT new_reference FROM basket_review_history WHERE booking_code=? AND prior_reference=?',(code,retry_from)).fetchone()
+            if archived:
+                conn.rollback()
+                return (None,None) if archived['new_reference']==existing['payment_reference'] and existing['fingerprint']==fingerprint else (None,'BASKET_CONFLICT')
+            if not review_enabled() or retry_from!=existing['payment_reference'] or not review_safe(conn,code,existing):
+                conn.rollback();return None,'REVIEW_NOT_ELIGIBLE'
+            if any(conn.execute('SELECT 1 FROM '+table+' WHERE booking_code=? LIMIT 1',(code,)).fetchone() for table in ('basket_refunds','basket_cancellations','basket_primary_cancellations','basket_recovery')):
+                conn.rollback();return None,'REVIEW_NOT_ELIGIBLE'
+            retry=True
+        elif retry_from is not None or not canonical:
+            conn.rollback();return None,'REVIEW_NOT_ELIGIBLE'
         # Existing baskets retain their immutable replay semantics.
         if any(sum(x['provider']==p for x in canonical)>MAX_PER_PROVIDER for p in addons.PROVIDERS):
             conn.rollback()
@@ -267,12 +292,22 @@ def _prepare(conn,code,requests,method,customer,now):
         total=ticket['total']+sum(x['expectedTotalPrice'] for x in canonical)
         correlation=None
         if os.getenv('INTEROP_CORRELATION_ENABLED','')=='true':
-            try:correlation=correlation_id(code)
+            try:
+                count=conn.execute('SELECT COUNT(*) FROM basket_review_history WHERE booking_code=?',(code,)).fetchone()[0] if retry else 0
+                correlation=correlation_id(code+('-R'+str(count+2) if retry else ''))
             except ValueError:
                 conn.rollback()
                 return None,'INVALID_CORRELATION_ID'
-        conn.execute("""INSERT INTO basket_orders(booking_code,fingerprint,state,payment_reference,payment_method,ticket_total,total,owner,updated_at)
-                        VALUES(?,?,'PREPARING',?,?,?,?,?,?)""",(code,fingerprint,'PAY-'+correlation if correlation else 'PAY_'+_hash(code)[:32],method,ticket['total'],total,owner,now))
+        reference='PAY-'+correlation if correlation else 'PAY_'+_hash(code)[:32]
+        if retry:
+            previous=items(conn,code)
+            conn.execute('INSERT INTO basket_review_history VALUES(?,?,?,?,?,?)',(code,existing['payment_reference'],reference,json.dumps(dict(existing)),json.dumps([dict(x) for x in previous]),now))
+            conn.execute('DELETE FROM basket_items WHERE booking_code=?',(code,))
+            conn.execute("""UPDATE basket_orders SET fingerprint=?,state='PREPARING',payment_reference=?,payment_method=?,ticket_total=?,total=?,owner=?,updated_at=? WHERE booking_code=?""",
+                         (fingerprint,reference,method,ticket['total'],total,owner,now,code))
+        else:
+            conn.execute("""INSERT INTO basket_orders(booking_code,fingerprint,state,payment_reference,payment_method,ticket_total,total,owner,updated_at)
+                            VALUES(?,?,'PREPARING',?,?,?,?,?,?)""",(code,fingerprint,reference,method,ticket['total'],total,owner,now))
         for index,rq in enumerate(canonical,1):
             conn.execute("""INSERT INTO basket_items(booking_code,item_id,provider,offer_id,expected_total,state)
                             VALUES(?,?,?,?,?,'NOT_STARTED')""",(code,f'{correlation}-L{index}' if correlation else _id(rq['provider'],rq['offerId']),rq['provider'],rq['offerId'],rq['expectedTotalPrice']))
@@ -390,11 +425,15 @@ def trace_basket(allow_new=False):
         return wrapped
     return decorate
 
-@trace_basket(allow_new=True)
-def checkout(conn,code,requests,method,customer,now):
-    owner,error=_prepare(conn,code,requests,method,customer,now())
+def checkout(conn,code,requests,method,customer,now,retry_from=None):
+    owner,error=_prepare(conn,code,requests,method,customer,now(),retry_from)
     if not owner:
         return result(conn,code),error
+    ref=order(conn,code)['payment_reference']
+    with interop_monitor.origin_trace(ref[4:] if ref.startswith('PAY-WIS-') else None):
+        return _execute_checkout(conn,code,requests,customer,now,owner)
+
+def _execute_checkout(conn,code,requests,customer,now,owner):
     held_order=[]
     # Preflight all capabilities before any hold; do not reserve unpaid add-ons.
     try:

@@ -186,6 +186,49 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/pay',json={'method':'qris'},headers=self.auth).status_code,409)
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/cancel',headers=self.auth).status_code,200)
 
+    def test_review_retry_preserves_history_and_requires_explicit_consent(self):
+        with mock.patch.dict(os.environ,{'BASKET_REVIEW_RETRY_ENABLED':'true','INTEROP_CORRELATION_ENABLED':'true'}):
+            self.fake.hold_fail['transport']=(409,'NOT_AVAILABLE')
+            code=self.booking()
+            first=self.checkout(code)
+            self.assertEqual(first.status_code,409)
+            review=first.json['order']['reviewToken']
+            count=len(self.fake.calls)
+            self.assertEqual(self.checkout(code,providers=('hotel',),retryFrom=review).status_code,400)
+            self.assertEqual(len(self.fake.calls),count)
+            updated=self.checkout(code,providers=('hotel',),retryFrom=review,reviewConsent=True)
+            self.assertEqual(updated.status_code,200,updated.get_data(as_text=True))
+            self.assertEqual(updated.json['status'],'CONFIRMED')
+            self.assertEqual(updated.json['order']['correlationId'],'WIS-'+code+'-R2')
+            self.assertEqual(len(updated.json['addons']),1)
+            count=len(self.fake.calls)
+            replay=self.checkout(code,providers=('hotel',),retryFrom=review,reviewConsent=True)
+            self.assertEqual(replay.json['order'],updated.json['order'])
+            self.assertEqual(len(self.fake.calls),count)
+            self.assertEqual(self.checkout(code,providers=(),retryFrom=review,reviewConsent=True).status_code,409)
+            c=sqlite3.connect(self.db_path)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_review_history WHERE booking_code=?',(code,)).fetchone()[0],1)
+            c.close()
+
+    def test_review_primary_only_and_unknown_cannot_restart(self):
+        with mock.patch.dict(os.environ,{'BASKET_REVIEW_RETRY_ENABLED':'true','INTEROP_CORRELATION_ENABLED':'true'}):
+            self.fake.hold_fail['hotel']=(409,'NOT_AVAILABLE')
+            code=self.booking()
+            review=self.checkout(code,providers=('hotel',)).json['order']['reviewToken']
+            final=self.checkout(code,providers=(),retryFrom=review,reviewConsent=True)
+            self.assertEqual(final.status_code,200,final.get_data(as_text=True))
+            self.assertEqual(final.json['status'],'CONFIRMED')
+            self.assertEqual(final.json['addons'],[])
+            self.assertEqual(final.json['order']['totalPrice'],final.json['order']['ticketTotal'])
+            self.fake.hold_fail['hotel']='timeout'
+            unknown=self.booking()
+            out=self.checkout(unknown,providers=('hotel',))
+            self.assertEqual(out.status_code,503)
+            self.assertNotIn('reviewToken',out.json['order'])
+            count=len(self.fake.calls)
+            self.assertEqual(self.checkout(unknown,providers=(),retryFrom='PAY-WIS-'+unknown,reviewConsent=True).status_code,409)
+            self.assertEqual(len(self.fake.calls),count)
+
     def test_04_unknown_hold_pays_nothing_and_releases_the_rest(self):
         self.fake.hold_fail['transport']='timeout'
         code=self.booking()

@@ -953,7 +953,10 @@ def checkout_basket(code):
     method=b['payment'].get('method')
     if not isinstance(method,str) or method not in PAYMENT_METHODS: return err('Metode pembayaran tidak valid')
     reqs=b.get('addons',[])
-    if not isinstance(reqs,list) or not 1<=len(reqs)<=basket_checkout.MAX_ITEMS:
+    retry_from=b.get('retryFrom')
+    if retry_from is not None and (b.get('reviewConsent') is not True or not isinstance(retry_from,str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}',retry_from)):
+        return err('Persetujuan perubahan keranjang wajib',400,'REVIEW_CONSENT_REQUIRED')
+    if not isinstance(reqs,list) or not (0 if retry_from else 1)<=len(reqs)<=basket_checkout.MAX_ITEMS:
         return err('Pilih 1 sampai 6 add-on atau gunakan pembayaran tiket saja')
     seen=set();clean=[]
     for a in reqs:
@@ -976,14 +979,14 @@ def checkout_basket(code):
     customer={'name':r['name'],'phone':phone.strip(),'email':r['email']}
     if not basket_checkout.order(db(),code):
         booking_events.scheduled_sync(db(),providers=tuple(sorted({a['provider'] for a in clean})),force=True)
-    out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso)
+    out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso,retry_from=retry_from)
     if error=='ADDON_LINE_LIMIT':
         return err('Maksimal tiga layanan tambahan per jenis',400,'ADDON_LINE_LIMIT')
     if error:
         return jsonify({**out,'code':error,'message':'Pesanan berbeda, tidak aktif, atau membutuhkan pemeriksaan; tidak ada pembayaran baru.'}),409
     out['booking']=booking(one(code))
     if out['status']=='REVIEW_REQUIRED':
-        return jsonify({**out,'code':'BASKET_REVIEW_REQUIRED','message':'Add-on tidak dapat ditahan sesuai pilihan. Belum dibayar. Batalkan pesanan ini dan pilih ulang.'}),409
+        return jsonify({**out,'code':'BASKET_REVIEW_REQUIRED','message':'Add-on tidak dapat ditahan sesuai pilihan. Belum dibayar. Periksa ulang pilihan dan harga atau batalkan pesanan.'}),409
     if out['status'] in ('PREPARING','UNKNOWN_BEFORE_PAYMENT','PAID_CONFIRMING','RECOVERING'):
         return jsonify({**out,'code':'BASKET_PROCESSING','message':'Status keranjang belum pasti. Jangan buat pembayaran baru; periksa status pesanan.'}),503
     return jsonify(out)
