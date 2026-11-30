@@ -875,7 +875,8 @@ def addon_revisions(code):
     r=one(code)
     if not r: return err('Booking tidak ditemukan',404)
     if not can_modify_booking(r): return err('Akses ditolak',403)
-    response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()))
+    sync=booking_events.booking_sync_view(db())
+    response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()),**({'sync':sync} if sync else {}))
     response.headers['Cache-Control']='no-store';return response
 
 @api_bp.get('/bookings/<code>/addons')
