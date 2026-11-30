@@ -229,7 +229,6 @@ def attach(api_bp, deps):
             return e
         if not signing_key():
             return ierr(503, 'INTEROP_NOT_CONFIGURED', 'Offer signing key missing.')
-        lapse_holds()
         visit, msg = parse_visit(request.args.get('startDate', '').strip())
         if msg:
             return ierr(400, 'INVALID_DATES', 'startDate must be YYYY-MM-DD and not in the past.')
@@ -249,15 +248,26 @@ def attach(api_bp, deps):
             slug = region_slug(region)
             if not slug:
                 return ierr(400, 'INVALID_REGION', 'Unknown regionId.')
+        lapse_holds()
         # lat/lng/radiusKm are accepted and ignored: Wisata has no coordinates, so regionId decides.
-        sql = 'SELECT * FROM destinations' + (' WHERE region=?' if slug else '') + ' ORDER BY name, id'
-        rows = db().execute(sql, (slug,) if slug else ()).fetchall()
         day = visit.isoformat()
+        # One remote SQL statement instead of a separate stock query per
+        # destination. The stock predicate is identical to sold(); checkout
+        # still revalidates and locks stock in its existing transaction.
+        sql = """SELECT d.*, COALESCE(b.sold_qty, 0) AS interop_sold_qty
+                 FROM destinations d LEFT JOIN (
+                     SELECT destination_id, SUM(qty) AS sold_qty FROM bookings
+                     WHERE visit_date=? AND code!=''
+                       AND (status='PAID' OR (status='PENDING' AND expires_at IS NOT NULL AND expires_at > ?))
+                     GROUP BY destination_id
+                 ) b ON b.destination_id=d.id""" + (' WHERE d.region=?' if slug else '') + ' ORDER BY d.name, d.id'
+        params = (day, now_iso(), slug) if slug else (day, now_iso())
+        rows = db().execute(sql, params).fetchall()
         expiry_ms = int((time.time() + OFFER_TTL_SEC) * 1000)
         expires_at = datetime.fromtimestamp(expiry_ms / 1000, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         offers = []
         for d in rows:
-            remaining = max(0, d['daily_quota'] - sold(d['id'], day))
+            remaining = max(0, d['daily_quota'] - d['interop_sold_qty'])
             if remaining < qty:
                 continue
             unit = unit_price(d, visit, 'base')

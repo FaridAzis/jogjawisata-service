@@ -73,6 +73,34 @@ class Wisata02(unittest.TestCase):
         try: return c.execute('SELECT * FROM bookings WHERE code=?', (hid,)).fetchone()
         finally: c.close()
 
+    def test_offers_bulk_stock_matches_authoritative_sold_and_hold_release(self):
+        initial = offers(limit=20)
+        self.assertEqual(initial.status_code, 200)
+        items = initial.json['offers']
+        self.assertTrue(items)
+        with wisata.app.app_context():
+            for item in items:
+                d = wisata.db().execute('SELECT daily_quota FROM destinations WHERE id=?',
+                                        (int(item['resourceId']),)).fetchone()
+                self.assertEqual(item['remaining'], d[0] - wisata.sold(int(item['resourceId']), DAY))
+        item = items[0]
+        region = item['regionId']
+        held = hold(item)
+        self.assertEqual(held.status_code, 201)
+        hid = held.json['holdId']
+        try:
+            def remaining():
+                r = offers(regionId=region, limit=100)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(all(x['regionId'] == region for x in r.json['offers']))
+                return next((x['remaining'] for x in r.json['offers']
+                             if x['resourceId'] == item['resourceId']), 0)
+            self.assertEqual(remaining(), item['remaining'] - 1)
+            self.assertEqual(act(hid, 'release').status_code, 200)
+            self.assertEqual(remaining(), item['remaining'])
+        finally:
+            act(hid, 'release')
+
     def test_offer_fields_the_itinerary_client_requires(self):
         """Contract 0.2: description, imageUrl (absolute https or null), regionId, attributes, generatedAt."""
         data = offers().get_json()
