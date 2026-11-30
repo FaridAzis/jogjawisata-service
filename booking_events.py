@@ -9,6 +9,7 @@ import json
 import re
 import urllib.request
 import time
+import uuid
 import interop_monitor
 from datetime import date
 from flask import jsonify, request
@@ -45,7 +46,13 @@ END"""
 
 def install(connection):
     # DDL and writes use the caller's transaction; never emit pre-commit.
-    for statement in (_TABLE, _INSERT, _UPDATE, _DELETE, _INBOX):
+    for statement in (_TABLE, _INSERT, _UPDATE, _DELETE, _INBOX, """CREATE TABLE IF NOT EXISTS booking_event_sync_state (
+ scope TEXT NOT NULL, provider TEXT NOT NULL,
+ failures INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER NOT NULL DEFAULT 0,
+ lease_id TEXT, last_attempt_ms INTEGER, last_success_ms INTEGER,
+ sync_state TEXT NOT NULL DEFAULT 'lagging' CHECK(sync_state IN ('current','lagging','failed')),
+ PRIMARY KEY(scope,provider)
+)"""):
         connection.execute(statement)
 
 # Separate catalogue feed: existing booking-only consumers remain compatible.
@@ -182,7 +189,7 @@ def register(blueprint, database, staff_authorized=lambda: False):
         header=request.headers.get('Authorization','')
         if not 32<=len(secret)<=256 or not hmac.compare_digest(header.encode(),('Bearer '+secret).encode()):
             return jsonify(code='UNAUTHORIZED',message='Scheduler credential required'),401
-        return jsonify(peers=sync_all(database()))
+        return jsonify(scheduled_sync(database()))
 
     @blueprint.post('/admin/catalog-events/sync')
     def catalog_event_sync():
@@ -371,3 +378,62 @@ def _sync_stream(connection, peer, catalog):
         connection.rollback()
         raise
     return {'status':'ok','received':len(normalized),'nextCursor':cursor,'hasMore':page['hasMore']}
+
+
+def event_sync_delay(failures):
+    return min(900000, 120000 * 2 ** min(max(failures,0),3))
+
+def scheduled_sync(connection, *, clock=None, providers=('hotel','transport'), force=False):
+    """Opt-in pull only. Own transaction boundary; call before checkout writes."""
+    if os.getenv('BOOKING_EVENT_SYNC_ENABLED','')!='true':
+        return {'status':'disabled'}
+    scope=os.getenv('BOOKING_EVENT_SCOPE','')
+    if scope not in _ORIGINS:
+        return {'status':'disabled'}
+    clock=clock or (lambda: int(time.time()*1000))
+    results={}
+    for peer in providers:
+        token=os.getenv('BOOKING_EVENT_'+peer.upper()+'_TOKEN','')
+        if peer not in _ORIGINS[scope] or not 32<=len(token)<=256 or any(c.isspace() for c in token):
+            results[peer]={'status':'disabled'}
+            continue
+        at=clock()
+        lease=uuid.uuid4().hex
+        try:
+            # Forced pre-checkout reads can bypass healthy cadence, never failure backoff
+            # or an active lease. Read and release the claim before HTTP.
+            connection.execute("""INSERT INTO booking_event_sync_state(scope,provider,lease_id,last_attempt_ms,next_attempt_ms)
+                VALUES(?,?,?,?,?) ON CONFLICT(scope,provider) DO UPDATE SET
+                lease_id=excluded.lease_id,last_attempt_ms=excluded.last_attempt_ms,next_attempt_ms=excluded.next_attempt_ms
+                WHERE booking_event_sync_state.next_attempt_ms<=?
+                OR (?=1 AND booking_event_sync_state.lease_id IS NULL AND booking_event_sync_state.failures=0)""",
+                (scope,peer,lease,at,at+120000,at,int(force)))
+            claim=connection.execute('SELECT failures,lease_id FROM booking_event_sync_state WHERE scope=? AND provider=?',(scope,peer)).fetchone()
+            connection.commit()
+            if not claim or claim['lease_id']!=lease:
+                results[peer]={'status':'deferred'}
+                continue
+        except Exception:
+            connection.rollback()
+            results[peer]={'status':'unavailable'}
+            continue
+        try:
+            result=sync_peer(connection,peer)
+        except Exception:
+            connection.rollback()
+            result={'status':'unavailable'}
+        ok=result['status']=='ok'
+        failures=0 if ok else min(30,claim['failures']+1)
+        state=('lagging' if result.get('hasMore') else 'current') if ok else 'failed'
+        finished=clock()
+        try:
+            connection.execute("""UPDATE booking_event_sync_state SET failures=?,next_attempt_ms=?,lease_id=NULL,
+                last_success_ms=CASE WHEN ? THEN ? ELSE last_success_ms END,sync_state=?
+                WHERE scope=? AND provider=? AND lease_id=?""",
+                (failures,finished+event_sync_delay(failures),int(ok),finished,state,scope,peer,lease))
+            connection.commit()
+            results[peer]={**result,'syncState':state}
+        except Exception:
+            connection.rollback()
+            results[peer]={'status':'unavailable'}
+    return {'status':'ok','peers':results}

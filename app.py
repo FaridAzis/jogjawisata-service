@@ -840,6 +840,8 @@ def addon_offers(code):
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     provider = request.args.get('provider', '')
     if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
+    # Vercel fallback: an event can invalidate an offer, never decide its stock.
+    booking_events.scheduled_sync(db(),providers=(provider,))
     revision=booking_events.revisions(db())[provider]
     catalog_revision=booking_events.catalog_revisions(db())[provider]
     started=time.monotonic()
@@ -938,6 +940,8 @@ def checkout_basket(code):
     if not basket_checkout.order(db(),code) and any(a['provider'] not in addons.configured() for a in clean):
         return err('Add-on belum tersedia',503,'ADDON_NOT_CONFIGURED')
     customer={'name':r['name'],'phone':phone.strip(),'email':r['email']}
+    if not basket_checkout.order(db(),code):
+        booking_events.scheduled_sync(db(),providers=tuple(sorted({a['provider'] for a in clean})),force=True)
     out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso)
     if error=='ADDON_LINE_LIMIT':
         return err('Maksimal tiga layanan tambahan per jenis',400,'ADDON_LINE_LIMIT')
