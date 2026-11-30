@@ -905,6 +905,20 @@ def refund_unfulfilled_addons(code):
     if error: return jsonify({**out,'code':error,'message':'Refund belum dapat dicatat. Status gagal dan belum dibayar harus diverifikasi oleh provider.'}),409
     return jsonify(out)
 
+@api_bp.post('/bookings/<code>/addons/cancel')
+def cancel_confirmed_addons(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    if (r['source'] or 'web')!='web': return err('Pesanan partner dikelola origin',409)
+    body=request.get_json(silent=True)
+    requested=body.get('itemIds') if isinstance(body,dict) else None
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not isinstance(i,str) or not re.fullmatch(r'[0-9a-f]{32}',i) for i in requested) or len(set(requested))!=len(requested) or body.get('consent') is not True:
+        return err('Pilih layanan dan konfirmasi pembatalan simulasi',400,'INVALID_CANCEL_REQUEST')
+    out,error=basket_checkout.cancel_confirmed_addons(db(),code,requested,now_iso)
+    if error: return jsonify({**out,'code':error}),409
+    return jsonify(out)
+
 @api_bp.post('/bookings/<code>/checkout')
 def checkout_basket(code):
     """Origin owns one simulated payment; never silently drop selected services."""

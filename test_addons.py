@@ -650,3 +650,43 @@ class AddonCheckout(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestConfirmedAddonCancellation(unittest.TestCase):
+    def test_durable_partial_refund_and_replay_without_second_mutation(self):
+        conn=sqlite3.connect(':memory:');conn.row_factory=sqlite3.Row
+        self.addCleanup(conn.close)
+        basket_checkout.install(conn)
+        code='WIS-CANCEL-QA';iid='a'*32
+        conn.execute("INSERT INTO basket_orders VALUES(?, 'fp','CONFIRMED','paid','PAY-QA','simulated',100,400,NULL,'now')",(code,))
+        conn.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRMED','H-1',300,NULL,'{\"code\":\"V-1\"}','paid',NULL)",(code,iid))
+        conn.commit()
+        hold={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,iid),'offerId':'offer',
+            'currency':'IDR','simulation':True,'totalPrice':300,'reservationState':'reserved','paymentState':'paid',
+            'payment':{'method':'simulated','reference':'PAY-QA','amount':300},'voucher':{'code':'V-1'}}
+        calls=[]
+        def call(provider,method,path,key=None,body=None):
+            if path=='/capabilities':return {'provider':'hotel','contract':'0.2.0','durableStorage':True,'cancelSupported':True}
+            if method=='GET':return dict(hold)
+            calls.append((key,body))
+            hold.update(reservationState='cancelled',paymentState='partially_refunded',refundAmount=150)
+            if len(calls)==1:raise addons.Unknown('lost response')
+            return {'reservationState':'cancelled','paymentState':'partially_refunded','refundAmount':150}
+        now=lambda:'2026-11-30'
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'false'}):
+            self.assertEqual(basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)[1],'CANCEL_DISABLED')
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'true'}),mock.patch.object(addons,'_call',side_effect=call):
+            first,error=basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
+            self.assertIsNone(error);self.assertEqual(first['status'],'CANCEL_PENDING')
+            self.assertEqual(first['order']['refundedTotal'],0);self.assertIsNone(first['addons'][0]['voucher'])
+            second,error=basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
+            self.assertIsNone(error);self.assertEqual(calls[0],calls[1])
+            self.assertEqual(second['status'],'PARTIALLY_FULFILLED')
+            self.assertEqual(second['order']['refundedTotal'],150)
+            self.assertEqual(second['order']['allocatedTotal'],250)
+            self.assertEqual(second['order']['netPaidTotal'],250)
+            self.assertEqual(second['order']['pendingAllocation'],0)
+            self.assertEqual(second['addons'][0]['settlementReversedAmount'],150)
+            basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM basket_cancellations').fetchone()[0],1)

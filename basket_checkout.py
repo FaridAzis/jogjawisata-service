@@ -8,6 +8,8 @@ Legacy addon_orders remain readable and are not migrated or recharged.
 import hashlib
 import json
 import secrets
+import os
+import time
 from datetime import datetime, timedelta, timezone
 import addons
 
@@ -36,6 +38,13 @@ SCHEMA = (
        booking_code TEXT NOT NULL, item_id TEXT NOT NULL, amount INTEGER NOT NULL,
        refund_reference TEXT NOT NULL UNIQUE, verified_state TEXT NOT NULL, created_at TEXT NOT NULL,
        PRIMARY KEY(booking_code,item_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS basket_cancellations (
+       booking_code TEXT NOT NULL, item_id TEXT NOT NULL, cancel_key TEXT NOT NULL UNIQUE,
+       reference TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK(state IN ('requested','pending_confirmation','done','rejected','manual_required')),
+       armed INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
+       refund_amount INTEGER, payment_state TEXT, error_code TEXT,
+       PRIMARY KEY(booking_code,item_id), CHECK(refund_amount IS NULL OR refund_amount>=0)
     )""",
 )
 
@@ -90,6 +99,7 @@ def result(conn,code):
         # A legacy CONFIRMED flag alone is not proof of payment or a complete basket.
         return {'status':'LEGACY_REVIEW' if old else 'NONE','order':None,'addons':[addons.public(x) for x in old]}
     recorded=refunds(conn,code)
+    cancelled=cancellations(conn,code)
     lines=[]
     for item in items(conn,code):
         line=_public_item(item)
@@ -101,14 +111,26 @@ def result(conn,code):
             line['refundAmount']=refund['amount']
             line['refundReference']=refund['refund_reference']
             line['voucher']=None
+        cancellation=cancelled.get(item['item_id'])
+        if cancellation:
+            line['cancellationState']=cancellation['state']
+            line['cancellationError']=cancellation['error_code']
+            if cancellation['state']=='done':
+                line.update(state='CANCELLED',reservationState='cancelled',paymentState=cancellation['payment_state'],
+                    refundState='done' if cancellation['refund_amount'] else 'none',refundAmount=cancellation['refund_amount'],
+                    refundReference=cancellation['reference'],settlementState='reversed' if cancellation['refund_amount'] else 'allocated',
+                    settlementReversedAmount=cancellation['refund_amount'],voucher=None,refundEligible=False)
+            elif cancellation['armed'] and cancellation['state']=='pending_confirmation':
+                line['voucher']=None  # a dispatched cancellation may already have invalidated it
         lines.append(line)
-    refunded=sum(x['amount'] for x in recorded.values())
-    allocated=(row['ticket_total'] if row['payment_state']=='paid' else 0)+sum(x['totalPrice'] for x in lines if x['settlementState']=='allocated')
-    return {'status':row['state'],'order':{'orderId':code,'currency':'IDR','simulation':True,
+    reversed_total=sum(x['refund_amount'] for x in cancelled.values() if x['state']=='done')
+    refunded=sum(x['amount'] for x in recorded.values())+reversed_total
+    allocated=(row['ticket_total'] if row['payment_state']=='paid' else 0)+sum(x['totalPrice']-x.get('settlementReversedAmount',0) for x in lines if x['settlementState'] in ('allocated','reversed'))
+    return {'status':('CANCEL_PENDING' if any(x['armed'] and x['state']=='pending_confirmation' for x in cancelled.values()) else 'PARTIALLY_FULFILLED' if any(x['state']=='done' for x in cancelled.values()) else row['state']),'order':{'orderId':code,'currency':'IDR','simulation':True,
         'paymentState':row['payment_state'],'paymentReference':row['payment_reference'] if row['payment_state']=='paid' else None,
         'ticketTotal':row['ticket_total'],'totalPrice':row['total'],
         'allocatedTotal':allocated,'pendingAllocation':row['total']-allocated-refunded if row['payment_state']=='paid' else 0,
-        'refundState':'partially_refunded' if recorded else 'none','refundedTotal':refunded,
+        'refundState':'partially_refunded' if refunded else 'none','refundedTotal':refunded,'settlementReversedTotal':reversed_total,
         'netPaidTotal':row['total']-refunded if row['payment_state']=='paid' else 0,
         'settlementState':'allocated' if row['state']=='CONFIRMED' else 'pending',
         'processing':bool(row['owner']),'recoveryAvailable':not row['owner'] or _stale(row)},'addons':lines}
@@ -465,4 +487,94 @@ def refund_unfulfilled(conn,code,requested,now):
     except Exception:
         conn.rollback()
         raise
+    return result(conn,code),None
+
+
+def cancellations(conn,code):
+    return {r['item_id']:dict(r) for r in conn.execute('SELECT * FROM basket_cancellations WHERE booking_code=?',(code,)).fetchall()}
+
+def _cancel_identity(d,item,code):
+    return (isinstance(d,dict) and d.get('holdId')==item['hold_id'] and d.get('provider')==item['provider']
+        and d.get('externalRef')==_ref(code,item['item_id']) and d.get('offerId')==item['offer_id']
+        and d.get('currency')=='IDR' and d.get('simulation') is True
+        and type(d.get('totalPrice')) is int and d['totalPrice']==item['expected_total'])
+
+def _cancel_amount(d,total):
+    if not isinstance(d,dict) or d.get('reservationState')!='cancelled': return None
+    amount=d.get('refundAmount')
+    if type(amount) is not int or not 0<=amount<=total: return None
+    state=d.get('paymentState')
+    # A previously paid line cannot become legacy unpaid.
+    expected='refunded' if amount==total else 'partially_refunded' if amount>0 else 'paid'
+    return (amount,state) if state==expected else None
+
+def cancel_confirmed_addons(conn,code,requested,now):
+    """Cancel selected paid add-ons only; primary ticket remains unchanged.
+    Persist the same request key before network I/O; never infer refunds from price.
+    A provider GET must match the original line and corroborate the cancellation result.
+    """
+    if os.getenv('BASKET_CANCEL_ENABLED','')!='true':
+        return result(conn,code),'CANCEL_DISABLED'
+    row=order(conn,code)
+    by_id={i['item_id']:i for i in items(conn,code)}
+    if (not row or row['payment_state']!='paid' or row['state']!='CONFIRMED' or row['owner']
+        or any(i not in by_id or by_id[i]['state']!='CONFIRMED' or by_id[i]['payment_state']!='paid'
+               or not by_id[i]['hold_id'] for i in requested)):
+        return result(conn,code),'CANCEL_NOT_READY'
+    for iid in requested:
+        item=by_id[iid]
+        owner=secrets.token_hex(16)
+        at=int(time.time())
+        key=_key('cancel',code,iid)
+        reference='REF-'+_hash('cancel',code,iid)[:40]
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            current=order(conn,code)
+            if not current or current['state']!='CONFIRMED' or current['owner'] or current['payment_state']!='paid':
+                conn.rollback();return result(conn,code),'CANCEL_NOT_READY'
+            conn.execute("""INSERT INTO basket_cancellations(booking_code,item_id,cancel_key,reference,state)
+                VALUES(?,?,?,?,'requested') ON CONFLICT(booking_code,item_id) DO NOTHING""",(code,iid,key,reference))
+            claimed=conn.execute("""UPDATE basket_cancellations SET owner=?,lease_until=?
+                WHERE booking_code=? AND item_id=? AND state IN ('requested','pending_confirmation','manual_required','rejected')
+                AND (owner IS NULL OR lease_until<=?)""",(owner,at+120,code,iid,at))
+            journal=conn.execute('SELECT * FROM basket_cancellations WHERE booking_code=? AND item_id=?',(code,iid)).fetchone()
+            conn.commit()
+        except Exception:
+            conn.rollback();raise
+        if claimed.rowcount!=1: continue
+        def save(state,error=None,proof=None,arm=False):
+            cur=conn.execute("""UPDATE basket_cancellations SET state=?,error_code=?,refund_amount=?,payment_state=?,
+                armed=CASE WHEN ? THEN 1 ELSE armed END,owner=?,lease_until=?
+                WHERE booking_code=? AND item_id=? AND owner=?""",
+                (state,error,proof[0] if proof else None,proof[1] if proof else None,int(arm),
+                owner if arm else None,at+120 if arm else 0,code,iid,owner))
+            if cur.rowcount!=1:
+                conn.rollback();raise ClaimLost('cancellation claim lost')
+            conn.commit()
+        path='/holds/'+item['hold_id']
+        try:
+            cap=addons._call(item['provider'],'GET','/capabilities')
+            if cap.get('provider')!=item['provider'] or cap.get('contract') not in ('0.2.0','0.3.0') or cap.get('durableStorage') is not True:
+                raise addons.Unknown('capability identity')
+            if cap.get('cancelSupported') is not True and not journal['armed']:
+                save('manual_required','CANCEL_NOT_SUPPORTED');continue
+            d=addons._call(item['provider'],'GET',path)
+            if not _cancel_identity(d,item,code): raise addons.Unknown('hold identity')
+            if not journal['armed']:
+                if not _paid_proof(d,item,row['payment_reference']) or d.get('payment',{}).get('amount')!=item['expected_total']:
+                    save('manual_required','PAYMENT_PROOF_REQUIRED');continue
+            # Stable key and reference even when a previous request timed out.
+            save('pending_confirmation',arm=True)
+            response=addons._call(item['provider'],'POST',path+'/cancel',key=journal['cancel_key'],
+                body={'reason':'customer_request','refund':{'method':'simulated','reference':journal['reference']}})
+            proof=_cancel_amount(response,item['expected_total'])
+            verified=addons._call(item['provider'],'GET',path)
+            if proof is None or not _cancel_identity(verified,item,code) or _cancel_amount(verified,item['expected_total'])!=proof:
+                raise addons.Unknown('cancellation proof unavailable')
+            save('done',proof=proof)
+        except addons.Rejected as e:
+            # Even a definitive refusal after dispatch is not proof the earlier request did not succeed.
+            save('pending_confirmation' if journal['armed'] or e.code!='CANCEL_NOT_ALLOWED' else 'rejected',e.code)
+        except addons.Unknown:
+            save('pending_confirmation','OUTCOME_UNKNOWN')
     return result(conn,code),None
