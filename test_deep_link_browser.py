@@ -446,7 +446,8 @@ def test_interop_trip_addons_displayed_on_payment_and_success(server, page):
     assert not page.errors
 
 
-def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page):
+@pytest.mark.parametrize('reason',['NOT_AVAILABLE','HOLD_EXPIRED','OFFER_CHANGED'])
+def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page, reason):
     """Browser-only provider response fixture; actual checkout safety is tested in test_addons.py."""
     email=f'native{time.time_ns()}@test.com'
     account=_api(server,'/auth/register',{'name':'Uji Native','email':email,'password':'Passw0rd!123'})
@@ -462,7 +463,7 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
         route.fulfill(status=200,json={'available':True,'regionId':'diy:kabupaten-sleman','provider':p,'offers':offers})
     def addon_route(route):
         state['status_reads']+=1
-        route.fulfill(status=200,json={'status':'REVIEW_REQUIRED' if state['failed'] else 'NONE','order':{'paymentState':'unpaid'} if state['failed'] else None,'addons':[]})
+        route.fulfill(status=200,json={'status':'REVIEW_REQUIRED' if state['failed'] else 'NONE','order':{'paymentState':'unpaid','reviewToken':'qa-review-only','totalPrice':booking['total']+300000} if state['failed'] else None,'addons':[{'provider':'hotel','state':'HOLD_FAILED','errorCode':reason,'totalPrice':100000} ] if state['failed'] else []})
     def checkout_route(route):
         state['request']=route.request.post_data_json
         state['failed']=True
@@ -484,7 +485,7 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     page.locator('.basket-offer').nth(0).click()
     page.locator('.basket-offer').nth(1).click()
     assert page.locator('.basket-offer.selected').count()==2
-    _evidence(page,'wisata-native-selection')
+    _evidence(page,'wisata-native-selection-'+reason.lower())
     page.fill('#basketPhone','081234567890')
     page.check('#basketConsent')
     page.click('.pay-method[data-id="qris"]')
@@ -496,7 +497,9 @@ def test_locked_basket_ui_multiple_native_offers_and_review_failure(server, page
     assert state['status_reads']>=2
     assert page.is_disabled('#btnPayNow')
     assert page.locator('.eticket').count()==0
-    _evidence(page,'wisata-review-required')
+    expected={'NOT_AVAILABLE':'sudah tidak tersedia','HOLD_EXPIRED':'tahanan kedaluwarsa','OFFER_CHANGED':'harganya berubah'}[reason]
+    assert expected in page.inner_text('#payBasket')
+    _evidence(page,'wisata-review-required-'+reason.lower())
     assert not page.errors
 
 
@@ -552,6 +555,7 @@ def test_event_revision_refresh_removes_unavailable_addon_and_requires_review(se
         assert page.locator('.basket-offer').count()==1
     assert page.is_disabled('#btnPayNow')
     assert state['pay_writes']==0
+    _evidence(page,'wisata-event-review-'+change)
     page.click('#ackBasketReview')
     assert page.is_enabled('#btnPayNow')
     assert state['pay_writes']==0
@@ -594,6 +598,7 @@ def test_partial_refund_receipt_preserves_confirmed_voucher(server,page):
     page.evaluate("(code)=>location.hash='#/bayar/'+code",code)
     page.wait_for_selector('#refundUnfulfilledBtn')
     assert 'HOTEL-QA-VOUCHER' in page.inner_text('#addonResult')
+    _evidence(page,'wisata-confirmation-failed-before-refund')
     page.click('#refundUnfulfilledBtn')
     assert state['writes']==[]
     page.check('#refundUnfulfilledConsent')
