@@ -20,11 +20,11 @@ assert.equal(b.status,201);assert.equal(b.data.originCheckout,true);assert.deepE
 const access=b.data.accessToken,path='/rentals/bookings/'+b.data.bookingId;
 const direct=(p,action,extra={})=>call(path+'/options',{method:'POST',access,body:{provider:p,directAction:action,...extra}});
 const picks=[];
-for(const [p,a,z,qty] of [['hotel',start,end,1],['wisata',start,start,1],['wisata',visit,visit,2]]){
+for(const [p,a,z,qty] of [['hotel',start,end,1],['hotel',start,end,1],['wisata',start,start,1],['wisata',visit,visit,2]]){
  const query='offers?'+new URLSearchParams({startDate:a,endDate:z,regionId,quantity:String(qty),entityType:p==='hotel'?'lodging':'tourist_attraction',limit:'40'});
  const before=await provider(p,query);
  const r=await direct(p,'offers',{region,startDate:a,endDate:z,quantity:qty});
- assert.equal(r.status,200,JSON.stringify(r.data));const o=r.data.offers[0];assert.ok(o);
+ assert.equal(r.status,200,JSON.stringify(r.data));const o=r.data.offers.find(o=>p!=='hotel'||!picks.some(x=>x.p===p&&x.o.resourceId===o.resourceId));assert.ok(o,'distinct fixture offer');
  const original=before.offers.find(x=>x.resourceId===o.resourceId);assert.ok(original);assert.equal(original.totalPrice,o.totalPrice);
  picks.push({p,query,o,remaining:original.remaining,qty});
 }
@@ -34,7 +34,7 @@ const result=await call(path+'/origin-checkout',{method:'POST',body:payload,acce
 const d=result.data;console.log('Actual Transport origin checkout:',result.status,d.status,d.addons?.map(x=>[x.provider,x.state,x.errorCode]));
 assert.equal(result.status,200);assert.equal(d.status,'CONFIRMED');assert.equal(d.order.paymentState,'paid');
 assert.equal(d.order.totalPrice,b.data.totalPrice+picks.reduce((n,x)=>n+x.o.totalPrice,0));assert.equal(d.order.allocatedTotal,d.order.totalPrice);assert.equal(d.order.pendingAllocation,0);assert.ok(d.order.paymentReference);
-assert.equal(d.addons.length,3);assert.ok(d.addons.every(x=>x.state==='CONFIRMED'&&x.paymentState==='paid'&&x.voucherCode));
+assert.equal(d.addons.length,4);for(const p of ['hotel','wisata'])assert.equal(d.addons.filter(i=>i.provider===p).length,2);assert.ok(d.addons.every(x=>x.state==='CONFIRMED'&&x.paymentState==='paid'&&x.voucherCode));
 async function stock(){
  for(const x of picks){const fresh=await provider(x.p,x.query);assert.equal(fresh.offers.find(o=>o.resourceId===x.o.resourceId)?.remaining??0,x.remaining-x.qty);}
  const fresh=(await call(q)).data.vehicles.find(x=>x.id===v.id);assert.equal(fresh?.unitsAvailable??0,v.unitsAvailable-1);
@@ -44,4 +44,4 @@ assert.deepEqual((await call(path+'/origin-checkout',{method:'POST',access,body:
 assert.deepEqual((await call(path+'/origin-checkout',{access})).data,d);
 const lookup=await call('/rentals/lookup',{method:'POST',body:{bookingId:b.data.bookingId,customerPhone:'080000000000'}});
 assert.equal(lookup.status,200);assert.equal(lookup.data.paymentChannel,'origin_simulated');assert.deepEqual(lookup.data.originBasket,d);assert.equal(lookup.data.accessToken,undefined);await stock();
-console.log('PASS actual Transport origin + Hotel Worker + Flask Wisata: three add-ons, verified paid receipts, exact allocation, stock, replay and masked invoice lookup');
+console.log('PASS E1 LOCAL TRN: primary rental + two hotel + two Wisata lines; verified paid receipts, exact allocation, stock, replay and masked invoice lookup');

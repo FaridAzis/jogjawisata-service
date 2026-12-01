@@ -1,5 +1,8 @@
 name: Locked checkout - actual local providers
 on:
+  push:
+    branches: [feat/pm-dual-contract]
+    paths: ['ops/verify_actual_locked_providers.py','ops/verify_actual_hotel_origin.mjs','ops/verify_actual_transport_origin.mjs','.github/workflows/locked-actual-providers.yml']
   workflow_dispatch:
   pull_request:
     branches: [main, feat/locked-business-checkout]
@@ -17,13 +20,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: 0ef74c6ec777c2ffbe9d3d471e50e539f15086d6
+          ref: 2ece93ec2c4df77714787cd82db70223b791bce4
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjatrans-service
-          ref: d3e2d885ed80a44401ecabc7b5244a55c7152c7f
+          ref: 151074b1c20a108dc64e42efc8cffe656ebdc832
           path: transport
           persist-credentials: false
       - uses: actions/setup-node@v4
