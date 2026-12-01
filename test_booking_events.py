@@ -6,6 +6,46 @@ from flask import Flask, Blueprint
 import booking_events
 
 class TestBookingEventFeed(unittest.TestCase):
+    def test_peer_http_uses_explicit_service_identity_and_no_redirect(self):
+        from unittest.mock import MagicMock
+        token='test-reader-token-'+'x'*40
+        response=MagicMock()
+        response.status=200
+        response.read.return_value=b'{"events":[],"nextCursor":0,"hasMore":false}'
+        with patch('booking_events.urllib.request.build_opener') as build:
+            opener=build.return_value
+            opener.open.return_value.__enter__.return_value=response
+            for stream in ('booking-events','catalog-events'):
+                self.assertEqual(booking_events._read_stream_page(
+                    'https://jogjastay-interop-02.jogjawisata.workers.dev',
+                    token,0,stream)['nextCursor'],0)
+                req=opener.open.call_args.args[0]
+                self.assertEqual(req.get_header('User-agent'),'WisataJogja/1.0 (interoperabilitas; layanan Wisata)')
+                self.assertEqual(req.get_header('Authorization'),'Bearer '+token)
+                self.assertEqual(req.get_header('Accept'),'application/json')
+                self.assertTrue(req.full_url.endswith('/'+stream+'?limit=50&after=0'))
+                self.assertEqual(opener.open.call_args.kwargs['timeout'],10)
+            self.assertIsInstance(build.call_args.args[0],booking_events._NoRedirect)
+            self.assertIsNone(build.call_args.args[0].redirect_request(None,None,302,None,{},'https://other.invalid'))
+
+
+    def test_addon_http_uses_same_service_identity_and_keeps_auth(self):
+        import addons
+        from unittest.mock import MagicMock
+        response=MagicMock()
+        response.status=200
+        response.read.return_value=b'{}'
+        headers={'Authorization':'Bearer fake-test-only','Accept':'application/json'}
+        with patch('addons.urllib.request.build_opener') as build:
+            build.return_value.open.return_value.__enter__.return_value=response
+            self.assertEqual(addons._http('GET','https://jogjatrans-interop-02.jogjawisata.workers.dev/api/v1/interop/capabilities',headers,None,10),(200,{}))
+            req=build.return_value.open.call_args.args[0]
+            self.assertEqual(req.get_header('User-agent'),'WisataJogja/1.0 (interoperabilitas; layanan Wisata)')
+            self.assertEqual(req.get_header('Authorization'),headers['Authorization'])
+            self.assertNotIn('User-Agent',headers)
+            self.assertIs(build.call_args.args[0],addons._NoRedirect)
+            self.assertIsNone(addons._NoRedirect().redirect_request(None,None,302,None,{},'https://other.invalid'))
+
     def test_staging_failure_diagnostics_redacted_and_opt_in(self):
         from urllib.error import HTTPError, URLError
         flags={'BOOKING_EVENT_SCOPE':'staging','WISATA_STAGING_ONLY':'true',

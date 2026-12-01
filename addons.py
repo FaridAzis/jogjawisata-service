@@ -70,6 +70,9 @@ def configured():
 def _http(method, url, headers, body, timeout):
     """Replaceable in tests. Returns (status, parsed_json_or_None)."""
     data = None if body is None else json.dumps(body).encode()
+    # Identify this service honestly, consistently with integrations.DEFAULT_HEADERS.
+    # Never impersonate a browser or change redirect/authentication policy.
+    headers = {**headers, 'User-Agent': 'WisataJogja/1.0 (interoperabilitas; layanan Wisata)'}
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     opener = urllib.request.build_opener(_NoRedirect)
     try:

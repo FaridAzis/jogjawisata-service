@@ -306,7 +306,8 @@ def _read_catalog_page(origin,token,after):
 
 def _read_stream_page(origin, token, after, stream):
     req = urllib.request.Request(origin+'/api/v1/interop/'+stream+'?limit=50&after='+str(after),
-        headers={'Authorization':'Bearer '+token,'Accept':'application/json'})
+        headers={'Authorization':'Bearer '+token,'Accept':'application/json',
+                 'User-Agent':'WisataJogja/1.0 (interoperabilitas; layanan Wisata)'})
     with urllib.request.build_opener(_NoRedirect()).open(req, timeout=10) as response:
         raw = response.read(128001)
         if response.status != 200 or len(raw)>128000:
