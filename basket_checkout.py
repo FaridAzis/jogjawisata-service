@@ -377,6 +377,44 @@ def _record_confirm(conn,code,row,d,owner):
     voucher={k:v[k] for k in ('code','bookingId','roomId','hotelId','vehicleId','startDate','endDate','visitDate','destinationName','quantity') if k in v and isinstance(v[k],(str,int)) and not isinstance(v[k],bool)}
     _item_update(conn,code,row['item_id'],owner,state='CONFIRMED',payment_state='paid',voucher=json.dumps(voucher),error_code=None)
 
+def staging_e46_fixture(conn,code,scenario):
+    """Disabled by default; only a single explicitly named isolated staging fixture.
+    Never changes the provider, bypasses authentication, or affects a normal booking.
+    """
+    run=os.getenv('WISATA_STAGING_E46_RUN_TAG','')
+    if (os.getenv('WISATA_STAGING_E46_ENABLED')!='true'
+            or os.getenv('WISATA_STAGING_ONLY')!='true'
+            or os.getenv('BOOKING_EVENT_SCOPE')!='staging'
+            or os.getenv('VERCEL_ENV')!='production'
+            or not re.fullmatch(r'[0-9]{1,20}',run)
+            or not re.fullmatch(r'WJ-[A-Z0-9]{8}',code)
+            or scenario not in ('E4','E6')):
+        return False
+    from flask import has_request_context, request
+    import db_turso
+    if (not has_request_context()
+            or request.host!='jogjawisata-interop-staging.vercel.app'
+            or request.method!='POST'
+            or request.path!='/api/v1/bookings/'+code+'/checkout'
+            or db_turso.TURSO_DATABASE_URL!='libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            or not db_turso.is_turso_configured()
+            or not isinstance(conn,db_turso.HttpConnection)
+            or conn.origin!='https://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'):
+        return False
+    name='PM030-WIS-'+scenario+'-'+run
+    email=name.lower()+'@example.test'
+    rows=conn.execute("""SELECT b.code,b.destination_id,b.source,b.qty,b.name,b.email,
+        u.email AS owner_email,u.name AS owner_name
+        FROM bookings b JOIN users u ON u.id=b.user_id
+        WHERE b.email=? AND b.name=?""",(email,name)).fetchall()
+    if len(rows)!=1:
+        return False
+    b=rows[0]
+    return bool(b['code']==code and b['destination_id']==66 and b['qty']==1
+        and b['source']=='web' and b['name']==name and b['email']==email
+        and b['owner_email']==email and b['owner_name']==name)
+
+
 def _pay(conn,code,owner,now):
     """Atomically record local ticket and entire simulated order payment."""
     conn.execute('BEGIN IMMEDIATE')
@@ -396,11 +434,16 @@ def _pay(conn,code,owner,now):
         except (ValueError,TypeError,AttributeError):
             conn.rollback()
             return False
+        inject=staging_e46_fixture(conn,code,'E4') and bool(lines) and all(x['provider']=='hotel' for x in lines)
         current=now()
         cur=conn.execute("""UPDATE bookings SET status='PAID',paid_at=?,payment_method=?,payment_reference=?,updated_at=?
             WHERE code=? AND source='web' AND status='PENDING' AND expires_at>? AND total=?""",
             (current,r['payment_method'],r['payment_reference'],current,code,current,r['ticket_total']))
         if cur.rowcount!=1:
+            conn.rollback()
+            return False
+        if inject:
+            # Controlled rollback after the primary write, before durable payment.
             conn.rollback()
             return False
         cur=conn.execute("""UPDATE basket_orders SET state='PAID_CONFIRMING',payment_state='paid',updated_at=?
@@ -505,6 +548,13 @@ def _execute_checkout(conn,code,requests,customer,now,owner):
                 'payment':{'method':'simulated','reference':reference,'amount':row['expected_total']}})
             if not _paid_proof(d,row,reference):
                 raise addons.Unknown('unverified paid confirmation')
+            if (p=='hotel' and len(held_order)==2 and item==held_order[0]['item_id']
+                    and all(x['provider']=='hotel' for x in held_order)
+                    and staging_e46_fixture(conn,code,'E6')):
+                # Real provider commit was proved; simulate lost reply + immediate GET.
+                # Reconciliation remains the ordinary authenticated GET path.
+                _item_update(conn,code,item,owner,state='CONFIRM_UNKNOWN',error_code='OUTCOME_UNKNOWN')
+                continue
             _record_confirm(conn,code,row,d,owner)
         except (addons.Rejected,addons.Unknown):
             try:

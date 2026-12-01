@@ -151,6 +151,35 @@ class AddonCheckout(unittest.TestCase):
         finally:
             c=sqlite3.connect(self.db_path);c.execute('DROP TRIGGER IF EXISTS qa_reject_paid');c.commit();c.close()
 
+
+    def test_staging_e46_disabled_and_local_or_production_rejected(self):
+        code=self.booking()
+        with mock.patch.dict(os.environ,{'WISATA_STAGING_E46_ENABLED':'true',
+                'WISATA_STAGING_ONLY':'true','BOOKING_EVENT_SCOPE':'staging',
+                'VERCEL_ENV':'production','WISATA_STAGING_E46_RUN_TAG':'123'}):
+            con=sqlite3.connect(self.db_path)
+            try:
+                for host in ('jogjawisata-service.vercel.app','jogjawisata-interop-staging.vercel.app'):
+                    with wisata.app.test_request_context('/api/v1/bookings/'+code+'/checkout',base_url='https://'+host,method='POST'):
+                        self.assertFalse(basket_checkout.staging_e46_fixture(con,code,'E4'))
+                        self.assertFalse(basket_checkout.staging_e46_fixture(con,code,'E6'))
+            finally:con.close()
+
+    def test_controlled_e4_rollback_after_primary_write_releases_real_model_hold(self):
+        code=self.booking()
+        with mock.patch.object(basket_checkout,'staging_e46_fixture',side_effect=lambda conn,code,scenario: scenario=='E4'):
+            r=self.checkout(code,providers=('hotel',))
+        self.assertEqual(r.status_code,409,r.get_data(as_text=True))
+        self.assertEqual(r.json['status'],'REVIEW_REQUIRED')
+        self.assertEqual(r.json['order']['paymentState'],'unpaid')
+        self.assertEqual(r.json['addons'][0]['state'],'RELEASED')
+        self.assertEqual(self.status(code),'PENDING')
+        con=sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(con.execute('SELECT paid_at,payment_reference FROM bookings WHERE code=?',(code,)).fetchone(),(None,None))
+        finally:con.close()
+        self.assertFalse(any(c[2].endswith('/confirm') for c in self.fake.calls))
+
     def test_01_one_basket_one_payment_paid_vouchers(self):
         code = self.booking()
         r = self.checkout(code)
