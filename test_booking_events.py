@@ -6,6 +6,31 @@ from flask import Flask, Blueprint
 import booking_events
 
 class TestBookingEventFeed(unittest.TestCase):
+    def test_staging_failure_diagnostics_redacted_and_opt_in(self):
+        from urllib.error import HTTPError, URLError
+        flags={'BOOKING_EVENT_SCOPE':'staging','WISATA_STAGING_ONLY':'true',
+               'BOOKING_EVENT_STAGING_DIAGNOSTICS':'true'}
+        with patch.dict(os.environ,flags):
+            with self.assertLogs('booking_events',level='WARNING') as logs:
+                booking_events._staging_sync_diagnostic('hotel','SYNC',
+                    HTTPError('https://example.invalid/private-token',401,'private body',{},None))
+                booking_events._staging_sync_diagnostic('transport','SYNC',
+                    URLError('private-url-and-token'))
+                booking_events._staging_sync_diagnostic('hotel','SYNC',
+                    sqlite3.OperationalError('secret database connection'))
+                booking_events._staging_sync_diagnostic('hotel','SYNC',ValueError('Invalid identity'))
+            self.assertEqual(len(logs.output),4)
+            self.assertIn('code=HTTP_401',logs.output[0])
+            self.assertIn('code=NETWORK',logs.output[1])
+            self.assertIn('code=DB_OPERATION',logs.output[2])
+            self.assertIn('code=EVENT_IDENTITY',logs.output[3])
+            self.assertNotIn('private',str(logs.output))
+            self.assertNotIn('secret',str(logs.output))
+            with patch.dict(os.environ,{'BOOKING_EVENT_SCOPE':'production'}):
+                with patch('booking_events.logging.getLogger') as logger:
+                    booking_events._staging_sync_diagnostic('hotel','SYNC',ValueError('Invalid identity'))
+                    logger.assert_not_called()
+
     def setUp(self):
         self.conn = sqlite3.connect(':memory:')
         self.conn.row_factory = sqlite3.Row

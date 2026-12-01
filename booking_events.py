@@ -8,6 +8,11 @@ import os
 import json
 import re
 import urllib.request
+import urllib.error
+import logging
+import sqlite3
+import ssl
+import socket
 import time
 import uuid
 import interop_monitor
@@ -457,6 +462,43 @@ def _sync_stream(connection, peer, catalog):
 def event_sync_delay(failures):
     return min(900000, 120000 * 2 ** min(max(failures,0),3))
 
+def _staging_sync_diagnostic(peer, stage, exc):
+    """Emit only allowlisted failure categories, never URLs, bodies or credentials."""
+    if (os.getenv('BOOKING_EVENT_SCOPE')!='staging'
+            or os.getenv('WISATA_STAGING_ONLY')!='true'
+            or os.getenv('BOOKING_EVENT_STAGING_DIAGNOSTICS')!='true'
+            or peer not in ('hotel','transport')
+            or stage not in ('CLAIM','SYNC','STATE')):
+        return
+    if isinstance(exc, urllib.error.HTTPError):
+        code='HTTP_'+str(exc.code) if type(exc.code) is int and 300<=exc.code<=599 else 'HTTP_OTHER'
+    elif isinstance(exc, (TimeoutError,socket.timeout)):
+        code='TIMEOUT'
+    elif isinstance(exc, urllib.error.URLError):
+        reason=exc.reason
+        code=('TLS' if isinstance(reason,ssl.SSLError) else 'DNS' if isinstance(reason,socket.gaierror)
+              else 'TIMEOUT' if isinstance(reason,TimeoutError) else 'NETWORK')
+    elif isinstance(exc, json.JSONDecodeError):
+        code='BODY_JSON'
+    elif isinstance(exc, sqlite3.IntegrityError):
+        code='DB_CONSTRAINT'
+    elif isinstance(exc, sqlite3.OperationalError):
+        code='DB_OPERATION'
+    elif isinstance(exc, ValueError):
+        code={
+            'Invalid event':'EVENT_SHAPE','Invalid sequence':'EVENT_SEQUENCE',
+            'Invalid identity':'EVENT_IDENTITY','Invalid event type':'EVENT_TYPE',
+            'Invalid resource':'EVENT_RESOURCE','Unsupported event schema':'EVENT_SCHEMA',
+            'Invalid quantity':'EVENT_QUANTITY','Invalid date':'EVENT_DATE','Invalid state':'EVENT_STATE',
+            'Invalid timestamp':'EVENT_TIME','Invalid page':'PAGE_SHAPE',
+            'Invalid next cursor':'PAGE_CURSOR','Conflicting event replay':'EVENT_CONFLICT',
+            'Unexpected event page':'PAGE_RESPONSE',
+        }.get(str(exc),'VALUE')
+    else:
+        code='OTHER'
+    logging.getLogger(__name__).warning('PM030_WISATA_SYNC peer=%s stage=%s code=%s',peer,stage,code)
+
+
 def scheduled_sync(connection, *, clock=None, providers=('hotel','transport'), force=False):
     """Opt-in pull only. Own transaction boundary; call before checkout writes."""
     if os.getenv('BOOKING_EVENT_SYNC_ENABLED','')!='true':
@@ -487,13 +529,15 @@ def scheduled_sync(connection, *, clock=None, providers=('hotel','transport'), f
             if not claim or claim['lease_id']!=lease:
                 results[peer]={'status':'deferred'}
                 continue
-        except Exception:
+        except Exception as exc:
+            _staging_sync_diagnostic(peer,'CLAIM',exc)
             connection.rollback()
             results[peer]={'status':'unavailable'}
             continue
         try:
             result=sync_peer(connection,peer)
-        except Exception:
+        except Exception as exc:
+            _staging_sync_diagnostic(peer,'SYNC',exc)
             connection.rollback()
             result={'status':'unavailable'}
         ok=result['status']=='ok'
@@ -507,7 +551,8 @@ def scheduled_sync(connection, *, clock=None, providers=('hotel','transport'), f
                 (failures,(at//120000+1)*120000 if ok else finished+event_sync_delay(failures),int(ok),finished,state,scope,peer,lease))
             connection.commit()
             results[peer]={**result,'syncState':state}
-        except Exception:
+        except Exception as exc:
+            _staging_sync_diagnostic(peer,'STATE',exc)
             connection.rollback()
             results[peer]={'status':'unavailable'}
     return {'status':'ok','peers':results}
