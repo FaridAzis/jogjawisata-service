@@ -10,3 +10,9 @@ class ReviewUiWiring(unittest.TestCase):
         self.assertIn("Total sebelumnya ",source)
         self.assertIn("Lanjut tanpa add-on, hanya tiket wisata?",source)
         self.assertIn('await loadBasket(_payState.booking)',source)
+
+    def test_receipt_proof_requires_confirmed_paid_line_and_terminal_cancel_hides_recovery(self):
+        source=Path('public/index.html').read_text()
+        self.assertIn("const v = a.state === 'CONFIRMED' && a.paymentState === 'paid' && a.voucher && a.voucher.code ?",source)
+        self.assertIn("r.order.recoveryAvailable && !['REVIEW_REQUIRED','CANCELLED'].includes(r.status)",source)
+        self.assertIn("bad && r.status!=='CANCELLED' ? '<div class=",source)
