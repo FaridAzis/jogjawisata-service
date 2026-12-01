@@ -4317,7 +4317,7 @@
                 const rows = r.addons.map(a => {
                     const st = a.state === 'CONFIRMED' && a.paymentState !== 'paid' ? ['basket-state-warn', 'Reservasi terkonfirmasi; pembayaran belum terverifikasi'] : (ADDON_STATE[a.state] || ['basket-state-warn', a.state]);
                     const why = a.errorCode ? ` (${ADDON_REASON[a.errorCode] || a.errorCode})` : '';
-                    const v = a.voucher && a.voucher.code ? `<div style="font-size:0.78rem;color:var(--text-3)">Kode voucher: <strong style="font-family:monospace">${esc(a.voucher.code)}</strong>${a.paymentState === 'paid' ? ' · dibayar (simulasi)' : ''}</div>` : '';
+                    const v = a.voucher && a.voucher.code ? `<div style="font-size:0.78rem;color:var(--text-3)">Kode bukti pemesanan: <strong style="font-family:monospace">${esc(a.voucher.code)}</strong>${a.paymentState === 'paid' ? ' · dibayar (simulasi)' : ''}</div>` : '';
                     return `<div class="basket-result-row"><div><div style="font-weight:700">${BASKET_LABEL[a.provider] ? BASKET_LABEL[a.provider].icon + ' ' + BASKET_LABEL[a.provider].name : esc(a.provider)}</div>${v}${a.refundState==='refunded' ? `<div class="basket-note">Refund simulasi: ${fmt(a.refundAmount)} · ${esc(a.refundReference)}</div>` : ''}</div>
                       <div style="text-align:right"><div class="${st[0]}">${st[1]}${esc(why)}</div><div style="font-size:0.78rem;color:var(--text-3)">${fmt(a.totalPrice)}</div></div></div>`;
                 }).join('');
@@ -4606,7 +4606,7 @@
             if (b.status === 'PAID' && !b.pending_visit_date) {
                 badge = b.basketLinked ? '<span class="badge badge-paid">✓ Tiket lunas · cek layanan</span>' : '<span class="badge badge-paid">✓ Lunas</span>';
                 const pct = b.refundable_percent;
-                actions = b.basketLinked ? `<button class="btn btn-primary btn-sm" onclick="location.hash='#/bayar/${esc(b.code)}'">Detail pesanan & voucher</button>` : `
+                actions = b.basketLinked ? `<button class="btn btn-primary btn-sm" onclick="location.hash='#/bayar/${esc(b.code)}'">Lihat invoice dan bukti pemesanan</button>` : `
           <button class="btn btn-ghost btn-sm" onclick="showChangeModal('${esc(b.code)}', ${b.destination_id})">📅 Ubah tanggal</button>
           <button class="btn btn-sm" style="background:#fef3c7;color:#92400e" onclick="showRefundModal('${esc(b.code)}', ${b.total}, ${pct})">${pct}% Refund</button>`;
             } else if (b.status === 'PAID' && b.pending_visit_date) {
