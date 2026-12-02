@@ -58,11 +58,51 @@ async function stock(x,delta){
  const w=await provider(wisata,x.wquery);
  assert.equal(w.offers.find(v=>v.resourceId===x.dest.resourceId)?.remaining??0,x.dest.remaining-2*delta);
 }
+async function verifyE1(){
+ // E1 rehearsal with exactly two distinct resource lines from each peer.
+ const four=await prepare(85);
+ const vehicles=(await call(four.tquery)).data.vehicles;
+ const second=vehicles.find(v=>v.id!==four.vehicle.id&&v.offerId&&v.unitsAvailable>=1);
+ assert.ok(second,'second independent transport fixture');
+ const catalog=await provider(wisata,four.wquery);
+ const secondDest=catalog.offers.find(o=>o.resourceId!==four.dest.resourceId&&o.remaining>=2);
+ assert.ok(secondDest,'second independent Wisata fixture');
+ const visit=secondDest.startDate??four.dest.startDate??day(86);
+ const secondOffer=await call('/interop/origin/wisata-offer?'+new URLSearchParams({destinationId:secondDest.resourceId,date:visit,qty:'2'}));
+ assert.equal(secondOffer.status,200);assert.ok(secondOffer.data.offer);
+ four.payload.addons.push({provider:'transport',offerId:second.offerId,resourceId:second.id,startDate:second.startDate,endDate:second.endDate,quantity:1,expectedTotalPrice:second.totalPrice},secondOffer.data.offer);
+ const result4=await call(four.base+'/origin-checkout',{method:'POST',body:four.payload}),d4=result4.data;
+ assert.equal(result4.status,200);assert.equal(d4.status,'CONFIRMED');assert.equal(d4.addons.length,4);
+ for(const p of ['transport','wisata'])assert.equal(d4.addons.filter(i=>i.provider===p).length,2);
+ assert.equal(d4.order.paymentState,'paid');assert.equal(d4.order.allocatedTotal,d4.order.totalPrice);assert.equal(d4.order.pendingAllocation,0);
+ assert.equal(d4.order.totalPrice,four.roomTotal+four.payload.addons.reduce((n,i)=>n+i.expectedTotalPrice,0));
+ assert.ok(d4.addons.every(i=>i.paymentState==='paid'&&i.voucher?.code));
+ const rows4=db.prepare('SELECT * FROM hotel_origin_items WHERE booking_id=?').all(four.id);
+ assert.equal(rows4.length,4);
+ for(const i of rows4){const p=await provider(i.provider==='transport'?transport:wisata,'holds/'+i.hold_id);assert.equal(p.payment.reference,d4.order.paymentReference);assert.equal(p.payment.amount,i.amount);assert.equal(p.paymentState,'paid');}
+ async function stock4(){
+  await stock(four,1);
+  const vv=(await call(four.tquery)).data.vehicles;assert.equal(vv.find(v=>v.id===second.id)?.unitsAvailable??0,second.unitsAvailable-1);
+  const ww=await provider(wisata,four.wquery);assert.equal(ww.offers.find(o=>o.resourceId===secondDest.resourceId)?.remaining??0,secondDest.remaining-2);
+ }
+ await stock4();
+ assert.deepEqual((await call(four.base+'/origin-checkout',{method:'POST',body:{...four.payload,addons:[...four.payload.addons].reverse()}})).data,d4);
+ await stock4();
+ console.log('PASS E1 LOCAL STY: primary room + two transport + two Wisata lines; exact receipt allocation, stock, replay');
+}
 try{
  const cap=await provider(wisata,'capabilities');
  assert.equal(cap.durableStorage,true,'Workspace-backed local provider must advertise process-persistent storage');
  assert.equal(cap.paymentSupported,true);
  console.log('PASS local Wisata capability with workspace-backed SQLite; remote durability is tested separately');
+ if (process.argv.includes('--e1-only')) {
+  await verifyE1();
+ } else {
+  await verifyFullSuite();
+ }
+}finally{db.close();}
+
+async function verifyFullSuite(){
  const x=await prepare(55);
  assert.equal((await call(x.base+'/origin-checkout',{method:'POST',body:x.payload,auth:false})).status,403);
  const result=await call(x.base+'/origin-checkout',{method:'POST',body:x.payload});
@@ -184,34 +224,5 @@ try{
  }
  assert.equal(db.prepare('SELECT COUNT(*) n FROM booking_event_inbox').get().n,bookingCount);
  await stock(x,1);
- // E1 rehearsal with exactly two distinct resource lines from each peer.
- const four=await prepare(85);
- const vehicles=(await call(four.tquery)).data.vehicles;
- const second=vehicles.find(v=>v.id!==four.vehicle.id&&v.offerId&&v.unitsAvailable>=1);
- assert.ok(second,'second independent transport fixture');
- const catalog=await provider(wisata,four.wquery);
- const secondDest=catalog.offers.find(o=>o.resourceId!==four.dest.resourceId&&o.remaining>=2);
- assert.ok(secondDest,'second independent Wisata fixture');
- const visit=secondDest.startDate??four.dest.startDate??day(86);
- const secondOffer=await call('/interop/origin/wisata-offer?'+new URLSearchParams({destinationId:secondDest.resourceId,date:visit,qty:'2'}));
- assert.equal(secondOffer.status,200);assert.ok(secondOffer.data.offer);
- four.payload.addons.push({provider:'transport',offerId:second.offerId,resourceId:second.id,startDate:second.startDate,endDate:second.endDate,quantity:1,expectedTotalPrice:second.totalPrice},secondOffer.data.offer);
- const result4=await call(four.base+'/origin-checkout',{method:'POST',body:four.payload}),d4=result4.data;
- assert.equal(result4.status,200);assert.equal(d4.status,'CONFIRMED');assert.equal(d4.addons.length,4);
- for(const p of ['transport','wisata'])assert.equal(d4.addons.filter(i=>i.provider===p).length,2);
- assert.equal(d4.order.paymentState,'paid');assert.equal(d4.order.allocatedTotal,d4.order.totalPrice);assert.equal(d4.order.pendingAllocation,0);
- assert.equal(d4.order.totalPrice,four.roomTotal+four.payload.addons.reduce((n,i)=>n+i.expectedTotalPrice,0));
- assert.ok(d4.addons.every(i=>i.paymentState==='paid'&&i.voucher?.code));
- const rows4=db.prepare('SELECT * FROM hotel_origin_items WHERE booking_id=?').all(four.id);
- assert.equal(rows4.length,4);
- for(const i of rows4){const p=await provider(i.provider==='transport'?transport:wisata,'holds/'+i.hold_id);assert.equal(p.payment.reference,d4.order.paymentReference);assert.equal(p.payment.amount,i.amount);assert.equal(p.paymentState,'paid');}
- async function stock4(){
-  await stock(four,1);
-  const vv=(await call(four.tquery)).data.vehicles;assert.equal(vv.find(v=>v.id===second.id)?.unitsAvailable??0,second.unitsAvailable-1);
-  const ww=await provider(wisata,four.wquery);assert.equal(ww.offers.find(o=>o.resourceId===secondDest.resourceId)?.remaining??0,secondDest.remaining-2);
- }
- await stock4();
- assert.deepEqual((await call(four.base+'/origin-checkout',{method:'POST',body:{...four.payload,addons:[...four.payload.addons].reverse()}})).data,d4);
- await stock4();
- console.log('PASS E1 LOCAL STY: primary room + two transport + two Wisata lines; exact receipt allocation, stock, replay');
-}finally{db.close();}
+ await verifyE1();
+}

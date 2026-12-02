@@ -4,6 +4,7 @@ No live provider data, no production writes, no fake provider responses.
 """
 import os
 import sqlite3
+import sys
 from datetime import date,timedelta,datetime,timezone
 from secrets import token_hex
 
@@ -25,6 +26,51 @@ import addons
 import booking_events
 import basket_checkout
 
+def verify_e1(c, auth, dest):
+    # E1 rehearsal: two distinct lines per peer on the same primary ticket.
+    # Disposable local state only: this cannot satisfy the real staging gate.
+    four_day=(date.today()+timedelta(days=85)).isoformat()
+    ticket4=c.post('/api/v1/bookings',json={'destination_id':dest,'visit_date':four_day,'qty':1},headers=auth)
+    assert ticket4.status_code==201
+    base4='/api/v1/bookings/'+ticket4.json['code']
+    picks4=[]
+    for peer in ('hotel','transport'):
+        offers4=c.get(base4+'/addon-offers?provider='+peer,headers=auth).json['offers']
+        selected=[]
+        for offer4 in offers4:
+            if offer4['remaining']>=1 and offer4['resourceId'] not in [x['resourceId'] for x in selected]:
+                selected.append(offer4)
+            if len(selected)==2: break
+        assert len(selected)==2,peer+' requires two independent fixture resources'
+        picks4.extend((peer,o) for o in selected)
+    payload4={'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
+        'addons':[{'provider':p,'offerId':o['offerId'],'expectedTotalPrice':o['totalPrice']} for p,o in picks4]}
+    result4=c.post(base4+'/checkout',json=payload4,headers=auth)
+    data4=result4.json or {}
+    assert result4.status_code==200 and data4.get('status')=='CONFIRMED', ('four-line checkout',result4.status_code,data4.get('status'))
+    order4=data4['order']; lines4=data4['addons']
+    assert len(lines4)==4 and all(sum(i['provider']==p for i in lines4)==2 for p in ('hotel','transport'))
+    assert order4['paymentState']=='paid' and order4['allocatedTotal']==order4['totalPrice']==ticket4.json['total']+sum(o['totalPrice'] for _,o in picks4)
+    assert order4['pendingAllocation']==0 and order4['paymentReference']
+    for item in lines4:
+        assert item['paymentState']=='paid' and item['voucher']['code']
+        persisted=addons._call(item['provider'],'GET','/holds/'+item['holdId'])
+        receipt=persisted['payment']
+        assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
+        assert receipt['reference']==order4['paymentReference'] and receipt['method']=='simulated'
+        assert receipt['amount']==item['totalPrice']
+    def stock4():
+        for peer,selected in picks4:
+            fresh=c.get(base4+'/addon-offers?provider='+peer,headers=auth).json['offers']
+            item=next((o for o in fresh if o['resourceId']==selected['resourceId']),None)
+            assert (item['remaining'] if item else 0)==selected['remaining']-1
+    stock4()
+    replay4=c.post(base4+'/checkout',json=payload4,headers=auth)
+    assert replay4.status_code==200 and replay4.json['addons']==lines4
+    assert replay4.json['order']['paymentReference']==order4['paymentReference']
+    stock4()
+    print('PASS E1 LOCAL WIS: primary ticket + two hotel + two transport lines; exact receipt allocation, stock, replay')
+
 def run():
     # Only override the event origin map in this isolated test interpreter.
     booking_events._ORIGINS['staging']={'hotel':'http://127.0.0.1:8781','transport':'http://127.0.0.1:8782'}
@@ -39,6 +85,9 @@ def run():
     with sqlite3.connect(wisata.DB) as db:
         db.row_factory=sqlite3.Row
         dest=db.execute("SELECT id FROM destinations WHERE region='kabupaten-sleman' ORDER BY id LIMIT 1").fetchone()['id']
+    if '--e1-only' in sys.argv:
+        verify_e1(c, auth, dest)
+        return
     ticket=c.post('/api/v1/bookings',json={'destination_id':dest,'visit_date':day,'qty':1},headers=auth)
     assert ticket.status_code==201
     code=ticket.json['code']
@@ -199,49 +248,7 @@ def run():
     assert feed.status_code==200 and any(e['status']=='reserved' and e['paymentState']=='paid' and e['resourceId']==str(dest) for e in feed.json['events'])
     assert all(e['schemaVersion']=='1' for e in feed.json['events'])
     print('PASS actual Hotel and Transport HTTP event feeds -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
-    # E1 rehearsal: two distinct lines per peer on the same primary ticket.
-    # Disposable local state only: this cannot satisfy the real staging gate.
-    four_day=(date.today()+timedelta(days=85)).isoformat()
-    ticket4=c.post('/api/v1/bookings',json={'destination_id':dest,'visit_date':four_day,'qty':1},headers=auth)
-    assert ticket4.status_code==201
-    base4='/api/v1/bookings/'+ticket4.json['code']
-    picks4=[]
-    for peer in ('hotel','transport'):
-        offers4=c.get(base4+'/addon-offers?provider='+peer,headers=auth).json['offers']
-        selected=[]
-        for offer4 in offers4:
-            if offer4['remaining']>=1 and offer4['resourceId'] not in [x['resourceId'] for x in selected]:
-                selected.append(offer4)
-            if len(selected)==2: break
-        assert len(selected)==2,peer+' requires two independent fixture resources'
-        picks4.extend((peer,o) for o in selected)
-    payload4={'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
-        'addons':[{'provider':p,'offerId':o['offerId'],'expectedTotalPrice':o['totalPrice']} for p,o in picks4]}
-    result4=c.post(base4+'/checkout',json=payload4,headers=auth)
-    data4=result4.json or {}
-    assert result4.status_code==200 and data4.get('status')=='CONFIRMED', ('four-line checkout',result4.status_code,data4.get('status'))
-    order4=data4['order']; lines4=data4['addons']
-    assert len(lines4)==4 and all(sum(i['provider']==p for i in lines4)==2 for p in ('hotel','transport'))
-    assert order4['paymentState']=='paid' and order4['allocatedTotal']==order4['totalPrice']==ticket4.json['total']+sum(o['totalPrice'] for _,o in picks4)
-    assert order4['pendingAllocation']==0 and order4['paymentReference']
-    for item in lines4:
-        assert item['paymentState']=='paid' and item['voucher']['code']
-        persisted=addons._call(item['provider'],'GET','/holds/'+item['holdId'])
-        receipt=persisted['payment']
-        assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
-        assert receipt['reference']==order4['paymentReference'] and receipt['method']=='simulated'
-        assert receipt['amount']==item['totalPrice']
-    def stock4():
-        for peer,selected in picks4:
-            fresh=c.get(base4+'/addon-offers?provider='+peer,headers=auth).json['offers']
-            item=next((o for o in fresh if o['resourceId']==selected['resourceId']),None)
-            assert (item['remaining'] if item else 0)==selected['remaining']-1
-    stock4()
-    replay4=c.post(base4+'/checkout',json=payload4,headers=auth)
-    assert replay4.status_code==200 and replay4.json['addons']==lines4
-    assert replay4.json['order']['paymentReference']==order4['paymentReference']
-    stock4()
-    print('PASS E1 LOCAL WIS: primary ticket + two hotel + two transport lines; exact receipt allocation, stock, replay')
+    verify_e1(c, auth, dest)
     print('LIMIT: canonical local event verification; actual scheduler lag and remote HTTPS acceptance not established')
 
 if __name__=='__main__':

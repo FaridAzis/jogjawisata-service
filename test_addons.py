@@ -401,6 +401,51 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(len([c for c in self.fake.calls if c[2].endswith('/confirm')]),1)
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/release')])
 
+    def test_e6_scheduled_recovery_retries_after_peer_outage(self):
+        code = self.booking()
+        original = self.fake.http
+        outage = True
+        attempts = []
+
+        def unreliable(method, url, headers, body, timeout):
+            if method == 'GET' and '/holds/' in url:
+                attempts.append(method)
+                if outage:
+                    raise OSError('peer unreachable')
+            status, data = original(method, url, headers, body, timeout)
+            if method == 'POST' and url.endswith('/confirm'):
+                raise OSError('confirmation response lost after provider commit')
+            return status, data
+
+        with mock.patch.object(addons, '_http', side_effect=unreliable):
+            first = self.checkout(code, providers=('hotel',)).get_json()
+            self.assertEqual(first['status'], 'UNKNOWN')
+            self.assertEqual(first['order']['paymentState'], 'paid')
+            writes = [call for call in self.fake.calls if call[1] == 'POST']
+            self.assertEqual(sum(call[2].endswith('/confirm') for call in writes), 1)
+            before = len(attempts)
+            with wisata.app.app_context():
+                c = wisata.db()
+                def job():
+                    return c.execute('SELECT * FROM basket_recovery WHERE booking_code=?', (code,)).fetchone()
+
+                with mock.patch.dict(os.environ, {'BASKET_RECOVERY_ENABLED': 'true', 'BOOKING_EVENT_SCOPE': 'staging'}):
+                    clock = lambda: job()['next_attempt_ms']
+                    now = lambda: '2026-11-30'
+                    self.assertEqual(basket_checkout.scheduled_recovery(c, now, clock=clock)['processed'], 1)
+                    self.assertEqual((job()['state'], job()['attempts']), ('pending', 1))
+                    self.assertGreater(len(attempts), before)
+                    self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_refunds WHERE booking_code=?', (code,)).fetchone()[0], 0)
+                    outage = False
+                    self.assertEqual(basket_checkout.scheduled_recovery(c, now, clock=clock)['processed'], 1)
+                    self.assertEqual((job()['state'], job()['attempts']), ('done', 2))
+
+            recovered = self.checkout(code, providers=('hotel',)).get_json()
+            self.assertEqual(recovered['status'], 'CONFIRMED')
+            self.assertEqual(recovered['order']['paymentReference'], first['order']['paymentReference'])
+            self.assertEqual(recovered['order']['allocatedTotal'], recovered['order']['totalPrice'])
+            self.assertEqual([call for call in self.fake.calls if call[1] == 'POST'], writes)
+
     def test_09a_timeout_recovery_requires_provider_identity_and_integer_amount(self):
         for field in ('provider','externalRef','totalPrice'):
             with self.subTest(field=field):
