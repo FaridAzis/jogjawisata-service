@@ -1,0 +1,91 @@
+name: PM030 Wisata current canonical journal (read only)
+on:
+  push:
+    branches: [feat/pm-dual-contract]
+    paths: ['.github/workflows/pm030-canonical-journal-readonly.yml']
+permissions:
+  contents: read
+concurrency:
+  group: wisata-w2-isolated-staging
+  cancel-in-progress: false
+jobs:
+  evidence-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Confirm prior aggregate audit and candidate source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          for repo,run in [('FaridAzis/jogjatrans-service',46837368749),('FaridAzis/jogjatrans-service',46828609812),('Sapexxx/jogjatrip-itinerary',46829572616)]:
+              req=urllib.request.Request(f'https://api.github.com/repos/{repo}/actions/runs/{run}',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  assert json.load(r)['conclusion']=='success'
+          PY
+  read-only-journal:
+    needs: evidence-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: interop-staging
+    steps:
+      - name: Confirm owner approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request
+          req=urllib.request.Request('https://api.github.com/repos/FaridAzis/jogjawisata-service/actions/runs/'+os.environ['RUN_ID']+'/approvals',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(req,timeout=20) as r: a=json.load(r)
+          assert any(x['state']=='approved' and x.get('user',{}).get('login')=='FaridAzis' and any(e['name']=='interop-staging' for e in x.get('environments',[])) for x in a)
+          PY
+      - name: Read aggregate only from exact staging Turso host
+        env:
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_STAGING_AUTH_TOKEN }}
+          STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
+          PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
+        run: |
+          python - <<'PY'
+          import os, json, urllib.request
+          from pathlib import Path
+          result={'scope':'SELECT aggregate only; no event payloads, data writes or deployments','provider':'wisata','activeCandidate':'e92f389068f1ff1e229451b00fe1cff13e1e9b45','result':'PENDING'}
+          stage='scope'
+          try:
+              host=os.environ['STAGING_HOST'].strip().lower()
+              assert host=='jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+              assert os.environ['PRODUCTION_HOST'].strip().lower()=='jogjawisata-db-vercel-icfg-gtbmvi31m4fcel0kxlwmxwcj.aws-us-east-1.turso.io'
+              assert os.environ['TURSO_AUTH_TOKEN'].strip()
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              stage='select'
+              sql='SELECT COUNT(*) AS n, COALESCE(MAX(sequence),0) AS upper FROM canonical_booking_event_outbox'
+              body={'requests':[{'type':'execute','stmt':{'sql':sql,'args':[],'want_rows':True}},{'type':'close'}]}
+              req=urllib.request.Request('https://'+host+'/v2/pipeline',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['TURSO_AUTH_TOKEN'],'Content-Type':'application/json','Accept':'application/json'},method='POST')
+              with opener.open(req,timeout=25) as r:
+                  raw=r.read(1000001)
+              assert len(raw)<=1000000
+              j=json.loads(raw)
+              assert j['baton'] is None and len(j['results'])==2 and all(x['type']=='ok' for x in j['results'])
+              q=j['results'][0]['response']['result']
+              assert q['affected_row_count']==0 and len(q['rows'])==1
+              n,u=q['rows'][0]
+              assert n['type']==u['type']=='integer'
+              n,u=int(n['value']),int(u['value'])
+              assert 0<n<=u<9007199254740991-1000000000000
+              result.update(count=n,upperCursor=1000000000000+u,nonempty=True,scopeVerified=True,result='PASS_CURRENT_WISATA_CANONICAL_JOURNAL')
+          except Exception as e:
+              result.update(result='FAIL_CURRENT_WISATA_CANONICAL_JOURNAL',failure={'stage':stage,'type':type(e).__name__})
+          finally:
+              Path('pm030-wisata-current-journal.json').write_text(json.dumps(result,indent=2)+'\n')
+              print(json.dumps(result,indent=2))
+          assert result['result']=='PASS_CURRENT_WISATA_CANONICAL_JOURNAL'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pm030-wisata-current-journal
+          path: pm030-wisata-current-journal.json
+          if-no-files-found: warn
