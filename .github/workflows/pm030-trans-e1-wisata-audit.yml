@@ -1,0 +1,98 @@
+name: PM030 Trans E1 independent Wisata receipt audit
+on:
+  push:
+    branches: [feat/pm-dual-contract]
+    paths: ['.github/workflows/pm030-trans-e1-wisata-audit.yml']
+permissions:
+  contents: read
+concurrency:
+  group: wisata-w2-isolated-staging
+  cancel-in-progress: false
+jobs:
+  receipt-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: interop-staging
+    steps:
+      - name: Verify existing E1 success and owner approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request
+          def get(path):
+              req=urllib.request.Request('https://api.github.com/'+path,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req,timeout=20) as r: return json.load(r)
+          prior=get('repos/FaridAzis/jogjatrans-service/actions/runs/46808089945')
+          assert prior['conclusion']=='success'
+          a=get('repos/FaridAzis/jogjawisata-service/actions/runs/'+os.environ['RUN_ID']+'/approvals')
+          assert any(x['state']=='approved' and x.get('user',{}).get('login')=='FaridAzis' and any(e['name']=='interop-staging' for e in x.get('environments',[])) for x in a)
+          PY
+      - name: Independently reconcile two already cancelled E1 holds (SELECT only)
+        env:
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_STAGING_AUTH_TOKEN }}
+          STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
+          PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request
+          from pathlib import Path
+          # Exact synthetic hold IDs and amounts from Trans E1 artifact 15569328809.
+          expected={'WJ-TF7L06EW':'2027-04-17','WJ-ZEHOL8BM':'2027-04-16'}
+          ref='PAY-TRN-RT-7388B81E21'
+          e={'scope':'Read-only independent Turso audit of two existing synthetic Trans E1 ticket holds','priorRun':46808089945,'priorArtifact':15569328809,'originCorrelationId':'TRN-RT-7388B81E21','checks':[],'result':'PENDING'}
+          stage='scope'
+          try:
+              host=os.environ['STAGING_HOST'].strip().lower()
+              assert host=='jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+              assert os.environ['PRODUCTION_HOST'].strip().lower()=='jogjawisata-db-vercel-icfg-gtbmvi31m4fcel0kxlwmxwcj.aws-us-east-1.turso.io'
+              assert os.environ['TURSO_AUTH_TOKEN'].strip()
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def query(sql,params=()):
+                  assert sql.startswith('SELECT ')
+                  body={'requests':[{'type':'execute','stmt':{'sql':sql,'args':[{'type':'text','value':x} for x in params],'want_rows':True}},{'type':'close'}]}
+                  req=urllib.request.Request('https://'+host+'/v2/pipeline',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['TURSO_AUTH_TOKEN'],'Content-Type':'application/json','Accept':'application/json'},method='POST')
+                  with opener.open(req,timeout=25) as r: raw=r.read(1000001)
+                  assert len(raw)<=1000000
+                  j=json.loads(raw)
+                  assert j['baton'] is None and len(j['results'])==2 and all(x['type']=='ok' for x in j['results'])
+                  result=j['results'][0]['response']['result']
+                  assert result['affected_row_count']==0
+                  def val(v):
+                      if v['type']=='null': return None
+                      if v['type']=='integer': return int(v['value'])
+                      assert v['type']=='text'
+                      return v['value']
+                  return [dict(zip([c['name'] for c in result['cols']],[val(v) for v in row])) for row in result['rows']]
+              for hid,day in expected.items():
+                  stage='verify-exact-hold'
+                  rows=query("SELECT code,destination_id,visit_date,qty,total,source,status,payment_method,payment_reference,CASE WHEN paid_at IS NOT NULL THEN 1 ELSE 0 END AS paid_proof,refund_amount FROM bookings WHERE code=?",(hid,))
+                  assert len(rows)==1
+                  b=rows[0]
+                  assert b['code']==hid and str(b['destination_id'])=='66' and b['visit_date']==day and b['qty']==1
+                  assert b['total']==10000 and b['source']=='interop:transport' and b['status']=='REFUNDED'
+                  assert b['payment_method']=='simulated' and b['payment_reference']==ref and b['paid_proof']==1 and b['refund_amount']==10000
+                  stage='verify-single-refund'
+                  j=query('SELECT partner,refund_amount,payment_state FROM interop_cancellations WHERE hold_id=?',(hid,))
+                  assert j==[{'partner':'transport','refund_amount':10000,'payment_state':'refunded'}]
+                  stage='verify-current-quota'
+                  q=query("SELECT daily_quota-(SELECT COALESCE(SUM(qty),0) FROM bookings WHERE destination_id=d.id AND visit_date=? AND (status='PAID' OR (status='PENDING' AND expires_at>strftime('%Y-%m-%dT%H:%M:%S','now')))) AS remaining FROM destinations d WHERE id=66",(day,))
+                  assert q==[{'remaining':1}]
+                  e['checks'].append({'holdId':hid,'visitDate':day,'paymentReferenceMatches':True,'paid':10000,'refund':10000,'refundJournalCount':1,'remainingQuota':1,'terminalStatus':'REFUNDED'})
+              e.update(result='PASS_INDEPENDENT_WISATA_TRN_E1',scopeVerified=True,paidTotal=20000,refundTotal=20000)
+          except Exception as ex:
+              e.update(result='FAIL_INDEPENDENT_WISATA_TRN_E1',failure={'stage':stage,'type':type(ex).__name__})
+          finally:
+              Path('pm030-trans-e1-wisata-audit.json').write_text(json.dumps(e,indent=2)+'\n')
+              print(json.dumps(e,indent=2))
+          assert e['result']=='PASS_INDEPENDENT_WISATA_TRN_E1'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pm030-trans-e1-wisata-audit
+          path: pm030-trans-e1-wisata-audit.json
+          if-no-files-found: warn
