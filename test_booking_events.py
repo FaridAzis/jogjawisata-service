@@ -433,3 +433,29 @@ class TestCanonicalBookingJournal(unittest.TestCase):
         with patch.dict(os.environ,{'BOOKING_EVENT_FEED_KEYS':'hotel:'+token,'BOOKING_EVENT_CANONICAL_ENABLED':'false'}):
             self.assertEqual(feed(1000000000001).status_code,503)
             self.assertEqual(feed(0).json['events'][0]['status'],'PENDING')
+
+
+class TestDedicatedItineraryReader(unittest.TestCase):
+    def test_scoped_canonical_reader_preserves_map(self):
+        import time
+        app = Flask(__name__)
+        now = int(time.time())
+        original = 'hotel:local-hotel-reader-fixture-123456789,transport:local-transport-reader-fixture-123456789'
+        token = 'a' * 64
+        settings = {'BOOKING_EVENT_FEED_KEYS': original, 'BOOKING_EVENT_SCOPE': 'staging', 'WISATA_STAGING_ONLY': 'true', 'BOOKING_EVENT_CANONICAL_ENABLED': 'true', 'BOOKING_EVENT_ITINERARY_READER_TOKEN': token, 'BOOKING_EVENT_ITINERARY_READER_START_AT': str(now-60), 'BOOKING_EVENT_ITINERARY_READER_EXPIRES_AT': str(now+60)}
+        base = 'https://jogjawisata-interop-staging.vercel.app'
+        path = '/api/v1/interop/booking-events'
+        def auth(key=token, url=base, route=path, method='GET'):
+            with app.test_request_context(route, base_url=url, method=method, headers={'Authorization': 'Bearer '+key}):
+                return booking_events._authorized()
+        with patch.dict(os.environ, settings):
+            self.assertEqual(auth(), 'itinerary')
+            self.assertEqual(auth('local-hotel-reader-fixture-123456789'), 'hotel')
+            self.assertFalse(auth('b'*64))
+            self.assertFalse(auth(url='https://example.com'))
+            self.assertFalse(auth(route='/api/v1/interop/catalog-events'))
+            self.assertFalse(auth(method='POST'))
+            for change in ({'BOOKING_EVENT_SCOPE':'production'}, {'BOOKING_EVENT_CANONICAL_ENABLED':'false'}, {'BOOKING_EVENT_ITINERARY_READER_EXPIRES_AT':str(now)}, {'BOOKING_EVENT_ITINERARY_READER_START_AT':str(now+1)}, {'INTEROP_LOG_READ_TOKEN':token}, {'BOOKING_EVENT_FEED_KEYS':original+',itinerary:'+'b'*64}):
+                with patch.dict(os.environ, change):
+                    self.assertFalse(auth())
+            self.assertEqual(os.environ['BOOKING_EVENT_FEED_KEYS'], original)

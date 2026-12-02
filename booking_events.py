@@ -121,6 +121,30 @@ def canonical_feed_ready(connection):
         return False
 
 
+def _itinerary_reader(token):
+    """Dedicated inbound reader; no modification of the existing peer map."""
+    secret = os.getenv('BOOKING_EVENT_ITINERARY_READER_TOKEN', '')
+    start = os.getenv('BOOKING_EVENT_ITINERARY_READER_START_AT', '')
+    end = os.getenv('BOOKING_EVENT_ITINERARY_READER_EXPIRES_AT', '')
+    if not (os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_CANONICAL_ENABLED') == 'true'
+            and request.host == 'jogjawisata-interop-staging.vercel.app'
+            and request.method == 'GET' and request.path == '/api/v1/interop/booking-events'
+            and re.fullmatch(r'[0-9a-f]{64}', secret)
+            and re.fullmatch(r'[0-9]{10}', start) and re.fullmatch(r'[0-9]{10}', end)
+            and int(start) <= time.time() < int(end) and int(end) - int(start) <= 86400):
+        return False
+    keys = _reader_keys()
+    if not {'hotel', 'transport'}.issubset(keys) or 'itinerary' in keys or secret in keys.values():
+        return False
+    other = {item.split(':', 1)[1].strip() for item in os.getenv('PARTNER_KEYS', '').split(',') if ':' in item}
+    other.update(value for name, value in os.environ.items()
+                 if name != 'BOOKING_EVENT_ITINERARY_READER_TOKEN' and name.endswith(('_TOKEN', '_SECRET', '_PASSWORD', '_SIGNING_KEY')))
+    other.update(os.getenv(name, '') for name in ('SECRET_KEY', 'ADMIN_TOKEN', 'CRON_SECRET'))
+    return secret not in other and hmac.compare_digest(token.encode(), secret.encode())
+
+
 def _authorized():
     header = request.headers.get('Authorization', '')
     if not header.startswith('Bearer '):
@@ -128,6 +152,8 @@ def _authorized():
     token = header[7:].strip()
     if not 32 <= len(token) <= 256:
         return False
+    if _itinerary_reader(token):
+        return 'itinerary'
     matches = [peer for peer, key in _reader_keys().items() if hmac.compare_digest(token.encode(), key.encode())]
     return matches[0] if matches else False
 
