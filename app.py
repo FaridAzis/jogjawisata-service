@@ -355,11 +355,35 @@ def _staging_hold_qa(token):
     return 'qa-hold-' + digest[:24] if allowed else None
 
 
+def _trip_readonly_valid(token, digest, expires, now, method, path):
+    if method != 'GET' or path not in ('/api/v1/interop/capabilities', '/api/v1/interop/offers'):
+        return False
+    if not re.fullmatch(r'jtr_ro_[A-Za-z0-9_-]{48}', token) or not re.fullmatch(r'[a-f0-9]{64}', digest) or not re.fullmatch(r'[0-9]{10}', expires):
+        return False
+    if not 0 < int(expires) - now <= 86400:
+        return False
+    return hmac.compare_digest(hashlib.sha256(token.encode('ascii')).hexdigest(), digest)
+
+
+def _trip_staging_readonly(token):
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()
+            and request.host == 'jogjawisata-interop-staging.vercel.app'):
+        return False
+    return _trip_readonly_valid(token, os.getenv('TRIP_STAGING_READONLY_SHA256', ''), os.getenv('TRIP_STAGING_READONLY_EXPIRES_AT', ''), time.time(), request.method, request.path)
+
+
 def current_partner():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
         return None
     token = auth[7:].strip()
+    if token.startswith('jtr_ro_'):
+        return 'trip-readonly' if _trip_staging_readonly(token) else None
     partner_map = parse_partner_keys()
     for partner, key in partner_map.items():
         if hmac.compare_digest(key, token):
