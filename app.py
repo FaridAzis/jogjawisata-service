@@ -206,6 +206,9 @@ def handle_cors_and_request_id(response):
     req_id = getattr(g, 'request_id', None) or str(uuid.uuid4())
     response.headers['X-Request-Id'] = req_id
     response.headers['X-Trace-ID'] = interop_monitor.trace_header() or req_id
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     if re.match(r'^/api(?:/v1)?/interop/',request.path):
         interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner(),db)
     if (getattr(g,'interop_records',[]) or getattr(g,'canonical_logs',[])) and (not STAGING_RUNTIME or _staging_initialized) and (not IS_VERCEL or db_turso.is_durable()):

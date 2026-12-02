@@ -402,6 +402,14 @@ class AddonCheckout(unittest.TestCase):
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/release')])
 
     def test_e6_scheduled_recovery_retries_after_peer_outage(self):
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(wisata, 'DB', os.path.join(state, 'recovery.sqlite')))
+        wisata.init()
+        account = C.post('/api/auth/register', json={
+            'name': 'Synthetic Recovery', 'email': 'e6@example.test', 'password': 'fixture-password-qa',
+        })
+        self.assertIn(account.status_code, (200, 201))
+        self.auth = {'Authorization': 'Bearer ' + account.get_json()['token']}
         code = self.booking()
         original = self.fake.http
         outage = True
