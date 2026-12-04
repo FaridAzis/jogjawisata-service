@@ -1,0 +1,42 @@
+name: PM030 Phase 11 Wisata form QA (isolated fixtures)
+on:
+  push:
+    branches: [ops/pm030-phase11-form-qa-20261205]
+    paths: ['.github/workflows/pm030-phase11-form-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pm030-phase11-qa-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  chromium-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install fixture-only local Flask and Chromium
+        run: |
+          pip install -r requirements.txt pytest playwright
+          python -m playwright install --with-deps chromium
+      - name: Verify customer form, deep links, dates, checkout and responsive behavior on disposable SQLite
+        env:
+          QA_BROWSER_EVIDENCE: browser-evidence
+          PARTNER_KEYS: 'hotel:hotel-fixture-only-0123456789abcdef,transport:transport-fixture-only-0123456789'
+          INTEROP_OFFER_SIGNING_KEY: 'local-fixture-only-signing-key'
+          SECRET_KEY: 'local-fixture-only-key'
+        run: |
+          python -m pytest test_review_ui.py test_deep_link_browser.py -q -rs
+      - name: Record immutable source
+        run: git rev-parse HEAD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wisata-phase11-form-evidence
+          path: browser-evidence/*.png
+          if-no-files-found: warn
+          retention-days: 7
