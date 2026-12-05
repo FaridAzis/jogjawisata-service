@@ -66,6 +66,69 @@ class TestProductionSafety(unittest.TestCase):
                     app.verify_vercel_target()
 
 
+    def test_staging_cold_booking_feed_authenticates_without_initializing_database(self):
+        import sqlite3
+        from time import time
+
+        now = int(time())
+        token = 'a' * 64
+        route = '/api/v1/interop/booking-events'
+        base = 'https://jogjawisata-interop-staging.vercel.app'
+        settings = {
+            'BOOKING_EVENT_SCOPE': 'staging',
+            'WISATA_STAGING_ONLY': 'true',
+            'BOOKING_EVENT_CANONICAL_ENABLED': 'true',
+            'BOOKING_EVENT_FEED_KEYS': 'hotel:' + 'b' * 64 + ',transport:' + 'c' * 64,
+            'BOOKING_EVENT_ITINERARY_READER_TOKEN': token,
+            'BOOKING_EVENT_ITINERARY_READER_START_AT': str(now - 60),
+            'BOOKING_EVENT_ITINERARY_READER_EXPIRES_AT': str(now + 60),
+        }
+        conn = sqlite3.connect(':memory:')
+        conn.executescript(
+            'CREATE TABLE booking_event_outbox (sequence INTEGER); '
+            'CREATE TABLE canonical_booking_event_outbox (sequence INTEGER);'
+        )
+        with patch.dict('os.environ', settings), patch.object(app, 'STAGING_RUNTIME', True), \
+             patch.object(app, '_staging_initialized', False), \
+             patch.object(app, '_staging_init_retry_at', 0.0), \
+             patch.object(app, 'init', side_effect=AssertionError('unexpected bootstrap')) as init, \
+             patch.object(app.db_turso, 'connect', return_value=conn) as connect:
+            client = app.app.test_client()
+            unauthorized = client.get(route, base_url=base)
+            self.assertEqual(unauthorized.status_code, 401)
+            connect.assert_not_called()
+
+            headers = {'Authorization': 'Bearer ' + token}
+            invalid = client.get(route + '?after=bad', base_url=base, headers=headers)
+            self.assertEqual(invalid.status_code, 400)
+            connect.assert_not_called()
+
+            page = client.get(route, base_url=base, headers=headers)
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.json, {'events': [], 'hasMore': False, 'nextCursor': 0})
+            connect.assert_called_once()
+
+            with patch.dict('os.environ', {'BOOKING_EVENT_ITINERARY_READER_EXPIRES_AT': str(now)}):
+                expired = client.get(route, base_url=base, headers=headers)
+                self.assertEqual(expired.status_code, 401)
+            init.assert_not_called()
+
+            # A warmed worker may otherwise flush read-only GET trace records to DB.
+            # Recreate a fresh in-memory database after request teardown closes the first.
+            warmed = sqlite3.connect(':memory:')
+            warmed.executescript(
+                'CREATE TABLE booking_event_outbox (sequence INTEGER); '
+                'CREATE TABLE canonical_booking_event_outbox (sequence INTEGER);'
+            )
+            with patch.object(app, '_staging_initialized', True), \
+                 patch.object(app.db_turso, 'connect', return_value=warmed), \
+                 patch.object(app.interop_monitor, 'flush', side_effect=AssertionError('read-only trace write')) as flush:
+                warm_page = client.get(route, base_url=base, headers=headers)
+                self.assertEqual(warm_page.status_code, 200)
+                self.assertEqual(warm_page.json, {'events': [], 'hasMore': False, 'nextCursor': 0})
+                flush.assert_not_called()
+            init.assert_not_called()
+
     def test_staging_cold_start_outage_is_fail_closed_and_retriable(self):
         with patch.object(app,'STAGING_RUNTIME',True), patch.object(app,'IS_VERCEL',True), \
              patch.object(app,'_staging_initialized',False), patch.object(app,'_staging_init_retry_at',0.0), \
