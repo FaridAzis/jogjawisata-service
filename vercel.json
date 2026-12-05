@@ -4,5 +4,29 @@
       "excludeFiles": "{venv/**,static/**,tests/**,test_*.py,*_backup*.py,*_backup*.html,data/*.xlsx,__pycache__/**}",
       "includeFiles": "{data/destinations.json,public/index.html,crs-vocabulary.json,public/static/img/**,ops/asset-parts/**}"
     }
-  }
+  },
+  "git": {
+    "deploymentEnabled": {
+      "feat/pm-dual-contract": false
+    }
+  },
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        }
+      ]
+    }
+  ]
 }

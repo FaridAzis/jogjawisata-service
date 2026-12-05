@@ -18,7 +18,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest
-      - run: python -m pytest test_api.py test_interop.py test_interop_0_2.py test_addons.py test_db_turso.py test_production_safety.py test_http_turso.py test_booking_events.py test_interop_monitor.py -q
+      - name: Verify repeated legacy database upgrade locally
+        run: python -m ops.verify_migration_local
+      - run: python -m pytest test_api.py test_interop.py test_interop_0_2.py test_addons.py test_db_turso.py test_production_safety.py test_http_turso.py test_booking_events.py test_interop_monitor.py test_review_ui.py -q
         env:
           PARTNER_KEYS: "hotel:hotel-ci-key-0123456789abcdef,transport:transport-ci-key-0123456789"
           INTEROP_OFFER_SIGNING_KEY: "ci-signing-key-for-github-actions-lokal-only"
@@ -35,3 +37,83 @@ jobs:
       - run: pip install -r requirements.txt pytest playwright
       - run: python -m playwright install --with-deps chromium
       - run: python -m pytest test_deep_link_browser.py -q
+        env:
+          QA_BROWSER_EVIDENCE: browser-evidence
+      - name: Upload synthetic candidate browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wisata-candidate-browser-fixtures
+          path: browser-evidence/*.png
+          retention-days: 7
+          if-no-files-found: warn
+
+  staging-source-package:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/pm-dual-contract'
+    needs: [api, deep-link-browser]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package exact tracked runtime source and owned UI assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wisata-release" "$RUNNER_TEMP/wisata-check"
+          OUT="$RUNNER_TEMP/wisata-release"
+          git rev-parse HEAD > "$OUT/source-sha.txt"
+          git archive --format=zip --output="$OUT/wisata-staging-source.zip" HEAD \
+            app.py addons.py basket_checkout.py booking_events.py db_turso.py integrations.py \
+            interop.py interop_log.py interop_monitor.py mailer.py openapi_spec.py webhooks.py \
+            crs-vocabulary.json interop-contract.yaml json-schema requirements.txt vercel.json \
+            data/destinations.json public
+          (cd "$OUT" && sha256sum wisata-staging-source.zip > SHA256SUMS)
+          python - "$OUT/wisata-staging-source.zip" "$RUNNER_TEMP/wisata-check" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names=z.namelist()
+              assert 'public/index.html' in names
+              assert 'data/destinations.json' in names
+              assert not any(n.startswith('.github/') or n.endswith('.xlsx') or '/.env' in n or n.startswith('.env') for n in names)
+              images=[n for n in names if n.startswith('public/static/img/') and n.endswith('.jpg')]
+              assert images, 'Owned images missing'
+              for n in images:
+                  assert z.read(n).startswith(b'\xff\xd8'), n
+              assert z.testzip() is None
+              z.extractall(sys.argv[2])
+              print(f'Packaged {len(images)} owned JPG assets; ZIP integrity verified')
+          PY
+      - name: Smoke-test the unpacked runtime using disposable SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wisata-check"
+          pip install -r requirements.txt
+          env -u VERCEL -u TURSO_DATABASE_URL -u TURSO_AUTH_TOKEN DB_PATH="$RUNNER_TEMP/wisata-check.sqlite" TESTING=1 SECRET_KEY=fixture-only-package-smoke-secret python - <<'PY'
+          import app
+          from pathlib import Path
+          c=app.app.test_client()
+          assert c.get('/').status_code==200
+          assert c.get('/api/v1/health').status_code==200
+          assert c.get('/api/v1/destinations').status_code==200
+          images=sorted(Path('public/static/img').glob('*.jpg'))
+          assert images
+          for p in images:
+              response=c.get('/static/img/'+p.name)
+              assert response.status_code==200 and response.data==p.read_bytes(), p.name
+          print(f'PASS unpacked runtime and {len(images)} image routes on disposable local storage')
+          PY
+      - name: Upload reviewed staging source package (no credentials)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wisata-staging-source
+          path: ${{ runner.temp }}/wisata-release/
+          retention-days: 7
+          if-no-files-found: error

@@ -17,6 +17,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 
 from flask import jsonify, request
+import booking_events
 
 CONTRACT_VERSION = '0.2.0'
 HOLD_TTL_MIN = 15
@@ -29,6 +30,19 @@ PHONE_RE = re.compile(r'^[0-9+\- ]{9,20}$')
 HOLD_FIELDS = {'offerId', 'quantity', 'customer', 'externalRef', 'consent', 'notes'}
 CUSTOMER_FIELDS = {'name', 'email', 'phone'}
 REGION_PREFIX = 'diy:'
+CANCEL_FLAG = 'INTEROP_CANCEL_ENABLED'
+
+def install_cancel(connection):
+    # Immutable result and key ownership are committed with the inventory release.
+    connection.execute("""CREATE TABLE IF NOT EXISTS interop_cancellations (
+        partner TEXT NOT NULL, idem_key TEXT NOT NULL, hold_id TEXT NOT NULL UNIQUE,
+        fingerprint TEXT NOT NULL, refund_amount INTEGER NOT NULL,
+        payment_state TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(partner,idem_key)
+    )""")
+
+def cancel_enabled():
+    return os.getenv(CANCEL_FLAG, '') == 'true'
 
 
 def attach(api_bp, deps):
@@ -42,6 +56,7 @@ def attach(api_bp, deps):
     now_iso = deps['now_iso']
     new_code = deps['new_code']
     parse_visit = deps['parse_visit']
+    refund_percent = deps['refund_percent']
 
     def ierr(status, code, message):
         # Contract shape {code, message}; `error` keeps the legacy Wisata envelope readable.
@@ -143,10 +158,12 @@ def attach(api_bp, deps):
     def lapse_holds():
         """Expire lapsed holds and erase customer data from holds that did not become reservations."""
         expire_stale()
-        db().execute(
-            "UPDATE bookings SET name='', email='', phone='' WHERE source LIKE 'interop:%' "
-            "AND status IN ('EXPIRED','CANCELLED') AND (name!='' OR email!='' OR phone!='')")
-        db().commit()
+        conn = db()
+        stale = ("source LIKE 'interop:%' AND status IN ('EXPIRED','CANCELLED') "
+                 "AND (name!='' OR email!='' OR phone!='')")
+        if conn.execute("SELECT 1 FROM bookings WHERE "+stale+" LIMIT 1").fetchone():
+            conn.execute("UPDATE bookings SET name='', email='', phone='' WHERE "+stale)
+            conn.commit()
 
     def hold_row(partner, hold_id):
         return db().execute('SELECT * FROM bookings WHERE code=? AND source=?', (hold_id, 'interop:' + partner)).fetchone()
@@ -166,7 +183,18 @@ def attach(api_bp, deps):
             'fulfillmentState': 'not_assigned',
             'expiresAt': iso_utc(r['expires_at']) if r['expires_at'] else None,
         }
-        if state == 'reserved' and r['payment_reference']:
+        cancellation = None
+        if r['status'] in ('REFUNDED', 'CANCELLED'):
+            cancellation = db().execute('SELECT payment_state,refund_amount FROM interop_cancellations WHERE hold_id=?', (r['code'],)).fetchone()
+            if cancellation:
+                out['paymentState'] = cancellation['payment_state']
+                out['refundAmount'] = cancellation['refund_amount']
+        # Keep historical 0.2 wire unchanged while cancellation is disabled.
+        # Once the candidate feature is enabled, a reserved ticket without a
+        # receipt is not a paid reservation; the cancellation wire stays consistent.
+        if state == 'reserved' and cancel_enabled() and not r['payment_reference']:
+            out['paymentState'] = 'not_applicable'
+        if (state == 'reserved' or cancellation and cancellation['payment_state'] in ('paid','refunded','partially_refunded')) and r['payment_reference']:
             out['payment'] = {'method': 'simulated', 'reference': r['payment_reference'],
                               'amount': r['total'], 'paidAt': iso_utc(r['paid_at']) if r['paid_at'] else None}
         if state == 'reserved':
@@ -191,6 +219,8 @@ def attach(api_bp, deps):
             'holds': True, 'holdTtlMinutes': HOLD_TTL_MIN, 'durableStorage': durable(), 'location': 'region',
             'requiredCustomerFields': ['name', 'email'], 'optionalCustomerFields': ['phone'],
             'maxQuantity': MAX_QTY, 'paymentSupported': True, 'paymentMode': 'simulated',
+            **({'cancelSupported': True} if cancel_enabled() and durable() else {}),
+            **({'bookingEvents': True} if durable() and booking_events.canonical_feed_ready(db()) else {}),
         })
 
     # ── GET /interop/offers ──────────────────────────────────────────────────
@@ -201,7 +231,6 @@ def attach(api_bp, deps):
             return e
         if not signing_key():
             return ierr(503, 'INTEROP_NOT_CONFIGURED', 'Offer signing key missing.')
-        lapse_holds()
         visit, msg = parse_visit(request.args.get('startDate', '').strip())
         if msg:
             return ierr(400, 'INVALID_DATES', 'startDate must be YYYY-MM-DD and not in the past.')
@@ -221,15 +250,26 @@ def attach(api_bp, deps):
             slug = region_slug(region)
             if not slug:
                 return ierr(400, 'INVALID_REGION', 'Unknown regionId.')
+        lapse_holds()
         # lat/lng/radiusKm are accepted and ignored: Wisata has no coordinates, so regionId decides.
-        sql = 'SELECT * FROM destinations' + (' WHERE region=?' if slug else '') + ' ORDER BY name, id'
-        rows = db().execute(sql, (slug,) if slug else ()).fetchall()
         day = visit.isoformat()
+        # One remote SQL statement instead of a separate stock query per
+        # destination. The stock predicate is identical to sold(); checkout
+        # still revalidates and locks stock in its existing transaction.
+        sql = """SELECT d.*, COALESCE(b.sold_qty, 0) AS interop_sold_qty
+                 FROM destinations d LEFT JOIN (
+                     SELECT destination_id, SUM(qty) AS sold_qty FROM bookings
+                     WHERE visit_date=? AND code!=''
+                       AND (status='PAID' OR (status='PENDING' AND expires_at IS NOT NULL AND expires_at > ?))
+                     GROUP BY destination_id
+                 ) b ON b.destination_id=d.id""" + (' WHERE d.region=?' if slug else '') + ' ORDER BY d.name, d.id'
+        params = (day, now_iso(), slug) if slug else (day, now_iso())
+        rows = db().execute(sql, params).fetchall()
         expiry_ms = int((time.time() + OFFER_TTL_SEC) * 1000)
         expires_at = datetime.fromtimestamp(expiry_ms / 1000, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         offers = []
         for d in rows:
-            remaining = max(0, d['daily_quota'] - sold(d['id'], day))
+            remaining = max(0, d['daily_quota'] - d['interop_sold_qty'])
             if remaining < qty:
                 continue
             unit = unit_price(d, visit, 'base')
@@ -305,33 +345,48 @@ def attach(api_bp, deps):
             return ierr(422, 'INVALID_OFFER', 'Offer no longer matches the current catalog.')
 
         conn = db()
-        conn.execute('BEGIN IMMEDIATE')  # serialise the quota check and the insert
+        code, now = new_code(), now_iso()
+        expires = (datetime.now() + timedelta(minutes=HOLD_TTL_MIN)).isoformat(timespec='seconds')
+        # One conditional write. SQLite serializes INSERT statements with direct
+        # bookings and concurrent partner holds; quota and both idempotency
+        # predicates are evaluated within the same write, not in a remote
+        # interactive transaction spanning several HTTP round trips.
+        sql = (
+            'INSERT INTO bookings(code,destination_id,visit_date,qty,tier,unit_price,total,name,email,phone,status,'
+            'refund_amount,refund_reason,created_at,updated_at,user_id,expires_at,source,external_ref,idempotency_key,'
+            'request_fingerprint,offer_id) '
+            'SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? '
+            'WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE source=? AND (idempotency_key=? OR external_ref=?)) '
+            'AND EXISTS (SELECT 1 FROM destinations WHERE id=? AND daily_quota >= ? + '
+            '(SELECT COALESCE(SUM(qty),0) FROM bookings WHERE destination_id=? AND visit_date=? AND code!=\'\' '
+            'AND (status=\'PAID\' OR (status=\'PENDING\' AND expires_at IS NOT NULL AND expires_at > ?)))) '
+            'RETURNING *'
+        )
+        params = (code, d['id'], day, qty, 'base', unit, unit * qty, name, email, phone, 'PENDING', 0, None, now, now,
+                  None, expires, source, ext, key, fingerprint, body['offerId'],
+                  source, key, ext, d['id'], qty, d['id'], day, now)
         try:
-            # Recheck inside the write transaction, including concurrent retries.
-            old = conn.execute('SELECT * FROM bookings WHERE source=? AND (idempotency_key=? OR external_ref=?) '
-                               'ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1',
-                               (source, key, ext, key)).fetchone()
-            if old:
-                conn.rollback()
-                if old['request_fingerprint'] != fingerprint or old['idempotency_key'] != key:
-                    return ierr(409, 'IDEMPOTENCY_CONFLICT', 'Key or externalRef already used for a different request.')
-                return jsonify(hold_value(old)), 200
-            if sold(d['id'], day) + qty > d['daily_quota']:
-                conn.rollback()
-                return ierr(409, 'NOT_AVAILABLE', 'Not enough tickets left on that date.')
-            code, now = new_code(), now_iso()
-            expires = (datetime.now() + timedelta(minutes=HOLD_TTL_MIN)).isoformat(timespec='seconds')
-            conn.execute(
-                'INSERT INTO bookings(code,destination_id,visit_date,qty,tier,unit_price,total,name,email,phone,status,'
-                'refund_amount,refund_reason,created_at,updated_at,user_id,expires_at,source,external_ref,idempotency_key,'
-                'request_fingerprint,offer_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (code, d['id'], day, qty, 'base', unit, unit * qty, name, email, phone, 'PENDING', 0, None, now, now,
-                 None, expires, source, ext, key, fingerprint, body['offerId']))
-            conn.commit()
+            if hasattr(conn, 'execute_atomic_insert'):
+                rows = conn.execute_atomic_insert(sql, params).fetchall()
+            else:
+                rows = conn.execute(sql, params).fetchall()
+                conn.commit()
         except Exception:
             conn.rollback()
             raise
-        return jsonify(hold_value(hold_row(partner, code))), 201
+        if rows:
+            return jsonify(hold_value(rows[0])), 201
+        # A competing request may have committed the exact same key while
+        # this request was preparing. Reconcile it before reporting stock.
+        old = conn.execute('SELECT * FROM bookings WHERE source=? AND (idempotency_key=? OR external_ref=?) '
+                           'ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1',
+                           (source, key, ext, key)).fetchone()
+        if old:
+            if old['request_fingerprint'] != fingerprint or old['idempotency_key'] != key:
+                return ierr(409, 'IDEMPOTENCY_CONFLICT', 'Key or externalRef already used for a different request.')
+            return jsonify(hold_value(old)), 200
+        return ierr(409, 'NOT_AVAILABLE', 'Not enough tickets left on that date.')
+
 
     # ── GET /interop/holds/{id} ──────────────────────────────────────────────
     @api_bp.get('/interop/holds/<hold_id>')
@@ -415,8 +470,8 @@ def attach(api_bp, deps):
             return ierr(409, 'IDEMPOTENCY_CONFLICT', 'The key was used for a different confirm body.')
         if r['status'] == 'EXPIRED':
             return ierr(409, 'HOLD_EXPIRED', 'Hold expired before confirmation.')
-        if r['status'] == 'CANCELLED':
-            return ierr(409, 'HOLD_RELEASED', 'Hold was released.')
+        if r['status'] in ('CANCELLED','REFUNDED'):
+            return ierr(409, 'HOLD_RELEASED', 'Hold was released or cancelled.')
         return jsonify(hold_value(r))
 
     # ── POST /interop/holds/{id}/release ─────────────────────────────────────
@@ -434,3 +489,65 @@ def attach(api_bp, deps):
             db().commit()
             r = hold_row(partner, hold_id)
         return jsonify(hold_value(r))
+
+
+    # Draft Contract 0.3 cancellation: do not advertise until rollout gates are met.
+    @api_bp.post('/interop/holds/<hold_id>/cancel')
+    def interop_cancel(hold_id):
+        partner, r, e = guarded(hold_id)
+        if e:
+            return e
+        key = request.headers.get('Idempotency-Key', '')
+        raw = request.get_data(cache=True)
+        if len(raw)>2000 or request.mimetype != 'application/json':
+            return ierr(400,'BAD_JSON','Invalid cancellation body.')
+        body = request.get_json(silent=True)
+        refund = body.get('refund') if isinstance(body,dict) else None
+        if (not isinstance(body,dict) or set(body)!={'reason','refund'} or body['reason']!='customer_request'
+                or not isinstance(refund,dict) or set(refund)!={'method','reference'}
+                or refund['method']!='simulated' or not isinstance(refund['reference'],str)
+                or not REF_RE.fullmatch(refund['reference'])):
+            return ierr(400,'BAD_JSON','Invalid simulated refund request.')
+        fingerprint = hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        conn = db()
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            prior = conn.execute('SELECT * FROM interop_cancellations WHERE partner=? AND idem_key=?',(partner,key)).fetchone()
+            if prior:
+                conn.rollback()
+                if prior['hold_id']!=hold_id or prior['fingerprint']!=fingerprint:
+                    return ierr(409,'IDEMPOTENCY_CONFLICT','The cancellation key was used for another request.')
+                return jsonify(reservationState='cancelled',paymentState=prior['payment_state'],refundAmount=prior['refund_amount'])
+            if not cancel_enabled():
+                conn.rollback()
+                return ierr(503,'INTEROP_NOT_CONFIGURED','Cancellation is not enabled.')
+            row = conn.execute('SELECT * FROM bookings WHERE code=? AND source=?',(hold_id,'interop:'+partner)).fetchone()
+            # Contract 0.2 empty confirm uses local PAID but has no simulated payment receipt.
+            # Never calculate a refund from the hold total alone.
+            if not row or row['status']!='PAID':
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','A confirmed reservation is required.')
+            if row['payment_reference'] and not row['paid_at']:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','Payment evidence requires reconciliation.')
+            paid = bool(row['payment_reference'] and row['paid_at'])
+            pct = refund_percent((date.fromisoformat(row['visit_date'])-date.today()).days)
+            if not pct:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','Cancellation is not permitted on or after the visit date.')
+            amount = row['total']*pct//100 if paid else 0
+            state = ('refunded' if amount==row['total'] else 'partially_refunded' if amount>0 else 'paid') if paid else 'not_applicable'
+            local_status = 'REFUNDED' if paid else 'CANCELLED'
+            now = now_iso()
+            changed = conn.execute("UPDATE bookings SET status=?,refund_amount=?,refund_reason='customer_request',updated_at=? WHERE code=? AND source=? AND status='PAID'",
+                                   (local_status,amount,now,hold_id,'interop:'+partner))
+            if changed.rowcount!=1:
+                conn.rollback()
+                return ierr(409,'CANCEL_NOT_ALLOWED','Reservation state changed.')
+            conn.execute('INSERT INTO interop_cancellations(partner,idem_key,hold_id,fingerprint,refund_amount,payment_state,created_at) VALUES(?,?,?,?,?,?,?)',
+                         (partner,key,hold_id,fingerprint,amount,state,now))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return jsonify(reservationState='cancelled',paymentState=state,refundAmount=amount)

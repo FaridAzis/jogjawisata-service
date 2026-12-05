@@ -1,8 +1,11 @@
 name: Locked checkout - actual local providers
 on:
+  push:
+    branches: [feat/pm-dual-contract]
+    paths: ['ops/verify_actual_locked_providers.py','ops/verify_actual_hotel_origin.mjs','ops/verify_actual_transport_origin.mjs','.github/workflows/locked-actual-providers.yml']
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, feat/locked-business-checkout]
 permissions:
   contents: read
 jobs:
@@ -17,13 +20,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjastay-hotel-service
-          ref: fa6e8c9295db528e99c7fc4c004c3373ff6f73b8
+          ref: 2ece93ec2c4df77714787cd82db70223b791bce4
           path: hotel
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: FaridAzis/jogjatrans-service
-          ref: 30bb939cf1b38873faf7f7b5fbb3e2ed282b6e84
+          ref: 151074b1c20a108dc64e42efc8cffe656ebdc832
           path: transport
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -55,7 +58,9 @@ jobs:
           export QA_TOKEN=local-saga-fixture-only-partner-0123456789
           export QA_OTHER=local-saga-fixture-only-other-0123456789
           export QA_TRANS=local-saga-fixture-only-transport-0123456789
-          export QA_EVENT=local-event-fixture-wisata-only-123456789
+          export QA_EVENT=local-event-fixture-wisata-to-hotel-123456789
+          export QA_EVENT_WISATA_TRANSPORT=local-event-fixture-wisata-to-transport-987654321
+          export QA_EVENT_WISATA_READER=local-event-fixture-wisata-reader-only-987654321
           export QA_EVENT_HOTEL_TRANSPORT=local-event-fixture-hotel-to-transport-123456789
           export QA_EVENT_HOTEL_WISATA=local-event-fixture-hotel-to-wisata-123456789
           export QA_EVENT_TRANS_HOTEL=local-event-fixture-transport-to-hotel-123456789
@@ -66,20 +71,20 @@ jobs:
           node --input-type=module <<'JS'
           import fs from 'node:fs';
           const cfg=JSON.parse(fs.readFileSync('wrangler.jsonc','utf8'));
-          delete cfg.services; delete cfg.vars;
+          delete cfg.services; delete cfg.vars; delete cfg.triggers;
           fs.writeFileSync('.wrangler-saga.jsonc',JSON.stringify(cfg));
           JS
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/schema.sql
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --file=db/seed.sql
           HASH=$(printf %s "$QA_TOKEN" | sha256sum | cut -d' ' -f1)
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-wisata','$HASH','local');"
-          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8781 --persist-to "$STATE/hotel" --var "BOOKING_EVENT_CANONICAL_ENABLED:true" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel.log" 2>&1 &
           PIDS+=($!)
           cd "$ROOT/transport"
           sed '/^\[\[services\]\]/,/^$/d' wrangler.toml > .wrangler-saga.toml
           npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/schema.sql
           npx wrangler d1 execute jogjatrans-db --config .wrangler-saga.toml --local --persist-to "$STATE/transport" --file=db/phase2-addon-journal.sql
-          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT,hotel:$QA_EVENT_HOTEL_TRANSPORT" --var "BOOKING_EVENT_SCOPE:local_fixture" --var "CATALOG_EVENT_SYNC_ENABLED:true" --var "BOOKING_EVENT_HOTEL_TOKEN:$QA_EVENT_TRANS_HOTEL" --var "BOOKING_EVENT_WISATA_TOKEN:$QA_EVENT_TRANS_WISATA" --var "JOGJATRANS_STAFF_PASSWORD:$QA_EVENT_STAFF_PASSWORD" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
+          npx wrangler dev --config .wrangler-saga.toml --local --ip 127.0.0.1 --port 8782 --persist-to "$STATE/transport" --var "BOOKING_EVENT_CANONICAL_ENABLED:true" --var "BOOKING_EVENT_FEED_KEYS:wisata:$QA_EVENT_WISATA_TRANSPORT,hotel:$QA_EVENT_HOTEL_TRANSPORT" --var "BOOKING_EVENT_SCOPE:local_fixture" --var "CATALOG_EVENT_SYNC_ENABLED:true" --var "BOOKING_EVENT_HOTEL_TOKEN:$QA_EVENT_TRANS_HOTEL" --var "BOOKING_EVENT_WISATA_TOKEN:$QA_EVENT_TRANS_WISATA" --var "JOGJATRANS_STAFF_PASSWORD:$QA_EVENT_STAFF_PASSWORD" --var "INTEROP_SIMULATED_PAYMENT_ENABLED:true" --var "INTEROP_PARTNER_WISATA_TOKEN:$QA_TOKEN" --var "INTEROP_PARTNER_HOTEL_TOKEN:$QA_OTHER" --var "INTEROP_OFFER_SIGNING_KEY:$SIGNING" --var "RENTAL_ORIGIN_CHECKOUT_ENABLED:true" --var "INTEROP_LOCAL_FIXTURE_ONLY:true" --var "HOTEL_DIRECT_BOOKING_ENABLED:true" --var "WISATA_DIRECT_BOOKING_ENABLED:true" --var "HOTEL_API_BASE_URL:http://127.0.0.1:8790" --var "WISATA_API_BASE_URL:http://127.0.0.1:8791" --var "HOTEL_INTEROP_TOKEN:$QA_TRANS" --var "WISATA_INTEROP_TOKEN:$QA_TRANS" > "$STATE/transport.log" 2>&1 &
           PIDS+=($!)
           for port in 8781 8782; do
             READY=0
@@ -95,7 +100,7 @@ jobs:
           # Explicit local persistent-host mode: workspace file survives process restart;
           # no claim of persistence across CI jobs or deployments.
           test -z "${TURSO_DATABASE_URL:-}" && test -z "${TURSO_AUTH_TOKEN:-}" && test -z "${VERCEL:-}"
-          DB_PATH="$STATE/wisata.sqlite" BOOKING_EVENT_FEED_KEYS="hotel:$QA_EVENT_HOTEL_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
+          DB_PATH="$STATE/wisata.sqlite" BOOKING_EVENT_CANONICAL_ENABLED=true BOOKING_EVENT_FEED_KEYS="hotel:$QA_EVENT_HOTEL_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="hotel:$QA_OTHER" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8783,debug=False,use_reloader=False)' > "$STATE/wisata.log" 2>&1 &
           PIDS+=($!)
           READY=0
           for i in $(seq 1 90); do
@@ -110,10 +115,10 @@ jobs:
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel-trans" --file=db/seed.sql
           HASH=$(printf %s "$QA_TRANS" | sha256sum | cut -d' ' -f1)
           npx wrangler d1 execute jogjastay-db --config .wrangler-saga.jsonc --local --persist-to "$STATE/hotel-trans" --command="INSERT INTO api_clients(name,token_hash,token_prefix) VALUES ('fixture-transport','$HASH','local');"
-          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8790 --persist-to "$STATE/hotel-trans" --var "BOOKING_EVENT_FEED_KEYS:transport:$QA_EVENT_TRANS_HOTEL" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel-trans.log" 2>&1 &
+          npx wrangler dev --config .wrangler-saga.jsonc --local --ip 127.0.0.1 --port 8790 --persist-to "$STATE/hotel-trans" --var "BOOKING_EVENT_CANONICAL_ENABLED:true" --var "BOOKING_EVENT_FEED_KEYS:transport:$QA_EVENT_TRANS_HOTEL" --var "LODGING_INTEROP_ENABLED:true" --var "LODGING_SIMULATED_PAYMENT_ENABLED:true" --var "LODGING_OFFER_SIGNING_KEY:$SIGNING" > "$STATE/hotel-trans.log" 2>&1 &
           PIDS+=($!)
           cd "$ROOT/wisata"
-          DB_PATH="$STATE/wisata-trans.sqlite" BOOKING_EVENT_FEED_KEYS="transport:$QA_EVENT_TRANS_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="transport:$QA_TRANS" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8791,debug=False,use_reloader=False)' > "$STATE/wisata-trans.log" 2>&1 &
+          DB_PATH="$STATE/wisata-trans.sqlite" BOOKING_EVENT_CANONICAL_ENABLED=true BOOKING_EVENT_FEED_KEYS="transport:$QA_EVENT_TRANS_WISATA" INTEROP_DURABLE_STORAGE=true PARTNER_KEYS="transport:$QA_TRANS" INTEROP_OFFER_SIGNING_KEY="$SIGNING" SECRET_KEY="$SIGNING" python -c 'import app; app.app.run(host="127.0.0.1",port=8791,debug=False,use_reloader=False)' > "$STATE/wisata-trans.log" 2>&1 &
           PIDS+=($!)
           for port in 8790 8791; do
             READY=0

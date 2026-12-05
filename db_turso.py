@@ -387,6 +387,18 @@ class HttpConnection:
                     raise
                 time.sleep(delays[attempt])
 
+    def execute_atomic_insert(self, sql, params=()):
+        """One autocommitted conditional INSERT; never retry an unknown outcome.
+
+        The database evaluates the quota and idempotency predicates within the
+        same SQLite write statement, without a network-held interactive lock.
+        """
+        if self._active or self._baton is not None or self._failed:
+            raise sqlite3.OperationalError('Atomic insert requires a clean connection')
+        if not sql.lstrip().upper().startswith('INSERT INTO BOOKINGS('):
+            raise ValueError('Atomic insert restricted to bookings')
+        return self._cursor(self._pipeline([self._stmt(sql, params)], closing=True)[0], 'INSERT')
+
     def execute(self, sql, params=()):
         command = sql.strip().rstrip(';').upper()
         if command in ('BEGIN', 'BEGIN TRANSACTION', 'BEGIN IMMEDIATE'):

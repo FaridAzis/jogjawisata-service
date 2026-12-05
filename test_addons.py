@@ -24,6 +24,7 @@ class Fake:
         self.confirm_fail = {}   # provider -> (status, code) | 'timeout' | 'unrecorded'
         self.price = {'hotel': 900000, 'transport': 300000}
         self.no_payment = set()
+        self.contract = '0.2.0'
 
     def http(self, method, url, headers, body, timeout):
         provider = 'hotel' if 'hotel.invalid' in url else 'transport'
@@ -33,7 +34,7 @@ class Fake:
         assert headers['Authorization'].startswith('Bearer ')
         ent = 'lodging' if provider == 'hotel' else 'vehicle_rental'
         if path == '/capabilities':
-            return 200, {'contract': '0.2.0', 'provider': provider, 'holds': True, 'durableStorage': True, 'holdTtlMinutes': 15,
+            return 200, {'contract': self.contract, 'provider': provider, 'holds': True, 'durableStorage': True, 'holdTtlMinutes': 15,
                          'entityTypes': [ent], 'paymentSupported': provider not in self.no_payment, 'paymentMode': 'simulated' if provider not in self.no_payment else 'none'}
         if path.startswith('/offers'):
             return 200, {'provider': provider, 'generatedAt': '2026-01-01T00:00:00Z', 'offers': [
@@ -66,9 +67,8 @@ class Fake:
             h['reservationState'] = 'reserved'
             h['voucher'] = {'code': 'V-' + hid, 'note': 'x'}
             if pay and f != 'unrecorded':
-                h['paymentState'] = 'paid'; h['payment'] = {'method': 'simulated', 'reference': pay['reference']}
-            return 200, {'holdId': hid, 'reservationState': 'reserved', 'paymentState': h['paymentState'], 'voucher': h['voucher'], 'totalPrice': h['totalPrice'],
-                         **({'payment': h['payment']} if h.get('payment') else {})}
+                h['paymentState'] = 'paid'; h['payment'] = {'method': 'simulated', 'reference': pay['reference'], 'amount':pay['amount']+(1 if f=='wrong_amount' else 0)}
+            return 200, dict(h)
         return 404, {'code': 'NOT_FOUND'}
 
 
@@ -117,6 +117,69 @@ class AddonCheckout(unittest.TestCase):
     def status(self, code):
         return C.get(f'/api/v1/bookings/{code}', headers=self.auth).get_json()['status']
 
+    def test_partner_contract_rollout(self):
+        for provider in ('hotel', 'transport'):
+            for version in ('0.2.0', '0.3.0'):
+                with self.subTest(provider=provider, version=version):
+                    self.fake.contract = version
+                    self.assertTrue(addons.check_ready(provider))
+                    self.fake.no_payment.add(provider)
+                    self.assertFalse(addons.check_ready(provider))
+                    self.fake.no_payment.remove(provider)
+            self.fake.contract = '0.4.0'
+            with self.assertRaises(addons.Rejected) as rejection:
+                addons.check_ready(provider)
+            self.assertEqual(rejection.exception.code, 'NOT_READY')
+
+    def test_primary_payment_failure_rolls_back_both_receipts_and_releases(self):
+        code=self.booking()
+        c=sqlite3.connect(self.db_path)
+        c.execute("""CREATE TRIGGER qa_reject_paid AFTER UPDATE OF payment_state ON basket_orders
+            WHEN NEW.payment_state='paid' BEGIN SELECT RAISE(ABORT,'fixture failure'); END""")
+        c.commit();c.close()
+        try:
+            out=self.checkout(code)
+            self.assertEqual(out.status_code,409,out.get_data(as_text=True))
+            self.assertEqual(out.json['status'],'REVIEW_REQUIRED')
+            self.assertEqual(out.json['order']['paymentState'],'unpaid')
+            self.assertTrue(all(i['state']=='RELEASED' for i in out.json['addons']))
+            self.assertFalse(any(x[2].endswith('/confirm') for x in self.fake.calls))
+            self.assertEqual(self.status(code),'PENDING')
+            c=sqlite3.connect(self.db_path)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_recovery WHERE booking_code=?',(code,)).fetchone()[0],0)
+            c.close()
+        finally:
+            c=sqlite3.connect(self.db_path);c.execute('DROP TRIGGER IF EXISTS qa_reject_paid');c.commit();c.close()
+
+
+    def test_staging_e46_disabled_and_local_or_production_rejected(self):
+        code=self.booking()
+        with mock.patch.dict(os.environ,{'WISATA_STAGING_E46_ENABLED':'true',
+                'WISATA_STAGING_ONLY':'true','BOOKING_EVENT_SCOPE':'staging',
+                'VERCEL_ENV':'production','WISATA_STAGING_E46_RUN_TAG':'123'}):
+            con=sqlite3.connect(self.db_path)
+            try:
+                for host in ('jogjawisata-service.vercel.app','jogjawisata-interop-staging.vercel.app'):
+                    with wisata.app.test_request_context('/api/v1/bookings/'+code+'/checkout',base_url='https://'+host,method='POST'):
+                        self.assertFalse(basket_checkout.staging_e46_fixture(con,code,'E4'))
+                        self.assertFalse(basket_checkout.staging_e46_fixture(con,code,'E6'))
+            finally:con.close()
+
+    def test_controlled_e4_rollback_after_primary_write_releases_real_model_hold(self):
+        code=self.booking()
+        with mock.patch.object(basket_checkout,'staging_e46_fixture',side_effect=lambda conn,code,scenario: scenario=='E4'):
+            r=self.checkout(code,providers=('hotel',))
+        self.assertEqual(r.status_code,409,r.get_data(as_text=True))
+        self.assertEqual(r.json['status'],'REVIEW_REQUIRED')
+        self.assertEqual(r.json['order']['paymentState'],'unpaid')
+        self.assertEqual(r.json['addons'][0]['state'],'RELEASED')
+        self.assertEqual(self.status(code),'PENDING')
+        con=sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(con.execute('SELECT paid_at,payment_reference FROM bookings WHERE code=?',(code,)).fetchone(),(None,None))
+        finally:con.close()
+        self.assertFalse(any(c[2].endswith('/confirm') for c in self.fake.calls))
+
     def test_01_one_basket_one_payment_paid_vouchers(self):
         code = self.booking()
         r = self.checkout(code)
@@ -130,6 +193,25 @@ class AddonCheckout(unittest.TestCase):
         # holds come before the payment: every hold call precedes every confirm call
         order = [c[2].split('/')[-1] if c[2] != '/holds' else 'hold' for c in self.fake.calls if c[1] == 'POST']
         self.assertEqual(order, ['hold', 'hold', 'confirm', 'confirm'])
+
+    def test_canonical_correlation_and_keys_replay_without_new_payment(self):
+        code=self.booking()
+        with mock.patch.dict(os.environ,{'INTEROP_CORRELATION_ENABLED':'true'}):
+            first=self.checkout(code)
+        self.assertEqual(first.status_code,200,first.get_data(as_text=True))
+        data=first.json
+        correlation='WIS-'+code
+        self.assertEqual(data['order']['correlationId'],correlation)
+        self.assertEqual(data['order']['paymentReference'],'PAY-'+correlation)
+        holds=[x for x in self.fake.calls if x[2]=='/holds']
+        self.assertEqual([x[4]['externalRef'] for x in holds],[correlation+'-L1',correlation+'-L2'])
+        self.assertEqual([x[3] for x in holds],[correlation+'-L1-HOLD',correlation+'-L2-HOLD'])
+        self.assertEqual([x[3] for x in self.fake.calls if x[2].endswith('/confirm')],[correlation+'-L1-CONF',correlation+'-L2-CONF'])
+        count=len(self.fake.calls)
+        with mock.patch.dict(os.environ,{'INTEROP_CORRELATION_ENABLED':'false'}):
+            replay=self.checkout(code)
+        self.assertEqual(replay.json['order'],data['order'])
+        self.assertEqual(len(self.fake.calls),count)
 
     def test_02_replay_sends_nothing(self):
         code = self.booking()
@@ -152,6 +234,49 @@ class AddonCheckout(unittest.TestCase):
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/confirm')])
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/pay',json={'method':'qris'},headers=self.auth).status_code,409)
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/cancel',headers=self.auth).status_code,200)
+
+    def test_review_retry_preserves_history_and_requires_explicit_consent(self):
+        with mock.patch.dict(os.environ,{'BASKET_REVIEW_RETRY_ENABLED':'true','INTEROP_CORRELATION_ENABLED':'true'}):
+            self.fake.hold_fail['transport']=(409,'NOT_AVAILABLE')
+            code=self.booking()
+            first=self.checkout(code)
+            self.assertEqual(first.status_code,409)
+            review=first.json['order']['reviewToken']
+            count=len(self.fake.calls)
+            self.assertEqual(self.checkout(code,providers=('hotel',),retryFrom=review).status_code,400)
+            self.assertEqual(len(self.fake.calls),count)
+            updated=self.checkout(code,providers=('hotel',),retryFrom=review,reviewConsent=True)
+            self.assertEqual(updated.status_code,200,updated.get_data(as_text=True))
+            self.assertEqual(updated.json['status'],'CONFIRMED')
+            self.assertEqual(updated.json['order']['correlationId'],'WIS-'+code+'-R2')
+            self.assertEqual(len(updated.json['addons']),1)
+            count=len(self.fake.calls)
+            replay=self.checkout(code,providers=('hotel',),retryFrom=review,reviewConsent=True)
+            self.assertEqual(replay.json['order'],updated.json['order'])
+            self.assertEqual(len(self.fake.calls),count)
+            self.assertEqual(self.checkout(code,providers=(),retryFrom=review,reviewConsent=True).status_code,409)
+            c=sqlite3.connect(self.db_path)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_review_history WHERE booking_code=?',(code,)).fetchone()[0],1)
+            c.close()
+
+    def test_review_primary_only_and_unknown_cannot_restart(self):
+        with mock.patch.dict(os.environ,{'BASKET_REVIEW_RETRY_ENABLED':'true','INTEROP_CORRELATION_ENABLED':'true'}):
+            self.fake.hold_fail['hotel']=(409,'NOT_AVAILABLE')
+            code=self.booking()
+            review=self.checkout(code,providers=('hotel',)).json['order']['reviewToken']
+            final=self.checkout(code,providers=(),retryFrom=review,reviewConsent=True)
+            self.assertEqual(final.status_code,200,final.get_data(as_text=True))
+            self.assertEqual(final.json['status'],'CONFIRMED')
+            self.assertEqual(final.json['addons'],[])
+            self.assertEqual(final.json['order']['totalPrice'],final.json['order']['ticketTotal'])
+            self.fake.hold_fail['hotel']='timeout'
+            unknown=self.booking()
+            out=self.checkout(unknown,providers=('hotel',))
+            self.assertEqual(out.status_code,503)
+            self.assertNotIn('reviewToken',out.json['order'])
+            count=len(self.fake.calls)
+            self.assertEqual(self.checkout(unknown,providers=(),retryFrom='PAY-WIS-'+unknown,reviewConsent=True).status_code,409)
+            self.assertEqual(len(self.fake.calls),count)
 
     def test_04_unknown_hold_pays_nothing_and_releases_the_rest(self):
         self.fake.hold_fail['transport']='timeout'
@@ -221,13 +346,36 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(r.status_code, 409)
         self.assertEqual(self.fake.calls, [])
 
-    def test_07_confirm_refused_after_payment_is_partial_never_cancelled(self):
+    def test_07_confirm_refused_without_terminal_proof_remains_unknown_never_cancelled(self):
         self.fake.confirm_fail['transport'] = (409, 'HOLD_EXPIRED')
         code = self.booking()
         j = self.checkout(code).get_json()
-        self.assertEqual(j['status'], 'PARTIAL')
+        self.assertEqual(j['status'], 'UNKNOWN')
         self.assertEqual(self.status(code), 'PAID')
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/release') and c[0] == 'hotel'], 'confirmed hotel is not released')
+
+    def test_07b_first_failed_confirmation_does_not_abandon_other_paid_hold(self):
+        self.fake.confirm_fail['hotel']='timeout'
+        code=self.booking()
+        j=self.checkout(code).json
+        self.assertEqual(j['status'],'UNKNOWN')
+        self.assertEqual(j['orderStatus'],'pending_confirmation')
+        self.assertEqual(next(x for x in j['addons'] if x['provider']=='hotel')['state'],'CONFIRM_UNKNOWN')
+        self.assertEqual(next(x for x in j['addons'] if x['provider']=='transport')['state'],'CONFIRMED')
+        self.assertEqual(len([x for x in self.fake.calls if x[2].endswith('/confirm')]),2)
+
+    def test_wrong_receipt_amount_never_confirms_or_refunds_without_proof(self):
+        code=self.booking()
+        self.fake.confirm_fail['hotel']='wrong_amount'
+        r=self.checkout(code)
+        self.assertEqual(r.status_code,200,r.get_data(as_text=True))
+        j=r.json
+        self.assertEqual(j['status'],'UNKNOWN')
+        h=next(x for x in j['addons'] if x['provider']=='hotel')
+        self.assertEqual(h['state'],'CONFIRM_UNKNOWN')
+        self.assertFalse(h.get('voucher'))
+        self.assertFalse(h.get('refundEligible'))
+        self.assertEqual(next(x for x in j['addons'] if x['provider']=='transport')['state'],'CONFIRMED')
 
     def test_08_unrecorded_payment_is_not_trusted(self):
         self.fake.confirm_fail['hotel'] = 'unrecorded'
@@ -247,11 +395,64 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(len(self.fake.calls),count)
         # An independently completed provider operation is discoverable with GET.
         h=next(iter(self.fake.holds.values()))
-        h.update(reservationState='reserved',paymentState='paid',payment={'method':'simulated','reference':j['order']['paymentReference']},voucher={'code':'V-RECOVERED'})
+        h.update(reservationState='reserved',paymentState='paid',payment={'method':'simulated','reference':j['order']['paymentReference'],'amount':h['totalPrice']},voucher={'code':'V-RECOVERED'})
         r=C.post(f'/api/v1/bookings/{code}/addons/reconcile',headers=self.auth)
         self.assertEqual(r.get_json()['status'],'CONFIRMED')
         self.assertEqual(len([c for c in self.fake.calls if c[2].endswith('/confirm')]),1)
         self.assertFalse([c for c in self.fake.calls if c[2].endswith('/release')])
+
+    def test_e6_scheduled_recovery_retries_after_peer_outage(self):
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(wisata, 'DB', os.path.join(state, 'recovery.sqlite')))
+        wisata.init()
+        account = C.post('/api/auth/register', json={
+            'name': 'Synthetic Recovery', 'email': 'e6@example.test', 'password': 'fixture-password-qa',
+        })
+        self.assertIn(account.status_code, (200, 201))
+        self.auth = {'Authorization': 'Bearer ' + account.get_json()['token']}
+        code = self.booking()
+        original = self.fake.http
+        outage = True
+        attempts = []
+
+        def unreliable(method, url, headers, body, timeout):
+            if method == 'GET' and '/holds/' in url:
+                attempts.append(method)
+                if outage:
+                    raise OSError('peer unreachable')
+            status, data = original(method, url, headers, body, timeout)
+            if method == 'POST' and url.endswith('/confirm'):
+                raise OSError('confirmation response lost after provider commit')
+            return status, data
+
+        with mock.patch.object(addons, '_http', side_effect=unreliable):
+            first = self.checkout(code, providers=('hotel',)).get_json()
+            self.assertEqual(first['status'], 'UNKNOWN')
+            self.assertEqual(first['order']['paymentState'], 'paid')
+            writes = [call for call in self.fake.calls if call[1] == 'POST']
+            self.assertEqual(sum(call[2].endswith('/confirm') for call in writes), 1)
+            before = len(attempts)
+            with wisata.app.app_context():
+                c = wisata.db()
+                def job():
+                    return c.execute('SELECT * FROM basket_recovery WHERE booking_code=?', (code,)).fetchone()
+
+                with mock.patch.dict(os.environ, {'BASKET_RECOVERY_ENABLED': 'true', 'BOOKING_EVENT_SCOPE': 'staging'}):
+                    clock = lambda: job()['next_attempt_ms']
+                    now = lambda: '2026-11-30'
+                    self.assertEqual(basket_checkout.scheduled_recovery(c, now, clock=clock)['processed'], 1)
+                    self.assertEqual((job()['state'], job()['attempts']), ('pending', 1))
+                    self.assertGreater(len(attempts), before)
+                    self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_refunds WHERE booking_code=?', (code,)).fetchone()[0], 0)
+                    outage = False
+                    self.assertEqual(basket_checkout.scheduled_recovery(c, now, clock=clock)['processed'], 1)
+                    self.assertEqual((job()['state'], job()['attempts']), ('done', 2))
+
+            recovered = self.checkout(code, providers=('hotel',)).get_json()
+            self.assertEqual(recovered['status'], 'CONFIRMED')
+            self.assertEqual(recovered['order']['paymentReference'], first['order']['paymentReference'])
+            self.assertEqual(recovered['order']['allocatedTotal'], recovered['order']['totalPrice'])
+            self.assertEqual([call for call in self.fake.calls if call[1] == 'POST'], writes)
 
     def test_09a_timeout_recovery_requires_provider_identity_and_integer_amount(self):
         for field in ('provider','externalRef','totalPrice'):
@@ -327,6 +528,30 @@ class AddonCheckout(unittest.TestCase):
         self.assertEqual(self.checkout(code,addons=picks[:1]).status_code,409)
         self.assertEqual(len(self.fake.calls),n)
         self.assertEqual(C.post(f'/api/v1/bookings/{code}/refund',json={},headers=self.auth).status_code,409)
+
+    def test_pm_line_limit_rejects_four_rows_without_provider_calls(self):
+        code=self.booking()
+        for provider in ('hotel','transport'):
+            with self.subTest(provider=provider):
+                picks=[{'provider':provider,'offerId':f'offer-{i}','expectedTotalPrice':self.fake.price[provider]} for i in range(4)]
+                r=self.checkout(code,addons=picks)
+                self.assertEqual(r.status_code,400,r.get_data(as_text=True))
+                self.assertEqual(r.get_json()['code'],'ADDON_LINE_LIMIT')
+        self.assertEqual(self.fake.calls,[])
+        self.assertEqual(self.status(code),'PENDING')
+
+    def test_pm_line_limit_allows_three_each_and_replay(self):
+        code=self.booking()
+        picks=[{'provider':p,'offerId':f'{p}-offer-{i}','expectedTotalPrice':self.fake.price[p]} for p in ('hotel','transport') for i in range(3)]
+        r=self.checkout(code,addons=picks)
+        self.assertEqual(r.status_code,200,r.get_data(as_text=True))
+        j=r.get_json()
+        self.assertEqual(j['status'],'CONFIRMED')
+        self.assertEqual(len(j['addons']),6)
+        self.assertEqual(j['order']['allocatedTotal'],j['order']['totalPrice'])
+        n=len(self.fake.calls)
+        self.assertEqual(self.checkout(code,addons=list(reversed(picks))).get_json()['status'],'CONFIRMED')
+        self.assertEqual(len(self.fake.calls),n)
 
     def test_14_unpaid_provider_is_not_offered_or_held(self):
         self.fake.no_payment.add('hotel')
@@ -507,7 +732,7 @@ class AddonCheckout(unittest.TestCase):
         self.fake.confirm_fail['transport']=(409,'HOLD_EXPIRED')
         code=self.booking()
         first=self.checkout(code).json
-        self.assertEqual(first['status'],'PARTIAL')
+        self.assertEqual(first['status'],'UNKNOWN')
         line=next(x for x in first['addons'] if x['provider']=='transport')
         hotel=next(x for x in first['addons'] if x['provider']=='hotel')
         path=f'/api/v1/bookings/{code}/addons/refund'
@@ -611,3 +836,162 @@ class AddonCheckout(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestConfirmedAddonCancellation(unittest.TestCase):
+    def test_durable_partial_refund_and_replay_without_second_mutation(self):
+        conn=sqlite3.connect(':memory:');conn.row_factory=sqlite3.Row
+        self.addCleanup(conn.close)
+        basket_checkout.install(conn)
+        code='WIS-CANCEL-QA';iid='a'*32
+        conn.execute("INSERT INTO basket_orders VALUES(?, 'fp','CONFIRMED','paid','PAY-QA','simulated',100,400,NULL,'now')",(code,))
+        conn.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRMED','H-1',300,NULL,'{\"code\":\"V-1\"}','paid',NULL)",(code,iid))
+        conn.commit()
+        hold={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,iid),'offerId':'offer',
+            'currency':'IDR','simulation':True,'totalPrice':300,'reservationState':'reserved','paymentState':'paid',
+            'payment':{'method':'simulated','reference':'PAY-QA','amount':300},'voucher':{'code':'V-1'}}
+        calls=[]
+        def call(provider,method,path,key=None,body=None):
+            if path=='/capabilities':return {'provider':'hotel','contract':'0.2.0','durableStorage':True,'cancelSupported':True}
+            if method=='GET':return dict(hold)
+            calls.append((key,body))
+            hold.update(reservationState='cancelled',paymentState='partially_refunded',refundAmount=150)
+            if len(calls)==1:raise addons.Unknown('lost response')
+            return {'reservationState':'cancelled','paymentState':'partially_refunded','refundAmount':150}
+        now=lambda:'2026-11-30'
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'false'}):
+            self.assertEqual(basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)[1],'CANCEL_DISABLED')
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'true'}),mock.patch.object(addons,'_call',side_effect=call):
+            first,error=basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
+            self.assertIsNone(error);self.assertEqual(first['status'],'CANCEL_PENDING')
+            self.assertEqual(first['order']['refundedTotal'],0);self.assertIsNone(first['addons'][0]['voucher'])
+            second,error=basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
+            self.assertIsNone(error);self.assertEqual(calls[0],calls[1])
+            self.assertEqual(second['status'],'PARTIALLY_FULFILLED')
+            self.assertEqual(second['order']['refundedTotal'],150)
+            self.assertEqual(second['order']['allocatedTotal'],250)
+            self.assertEqual(second['order']['netPaidTotal'],250)
+            self.assertEqual(second['order']['pendingAllocation'],0)
+            self.assertEqual(second['addons'][0]['settlementReversedAmount'],150)
+            basket_checkout.cancel_confirmed_addons(conn,code,[iid],now)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM basket_cancellations').fetchone()[0],1)
+
+
+    def test_whole_basket_only_cancels_primary_after_all_remote_proof(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        c.execute("CREATE TABLE bookings(code TEXT PRIMARY KEY,status TEXT,source TEXT,total INTEGER,refund_amount INTEGER,refund_reason TEXT,updated_at TEXT)")
+        basket_checkout.install(c)
+        code='WIS-WHOLE';i='b'*32
+        c.execute("INSERT INTO bookings VALUES(?,'PAID','web',100,0,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_orders VALUES(?,'fp','CONFIRMED','paid','PAY-QA','simulated',100,400,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRMED','H-1',300,NULL,'{\"code\":\"V-1\"}','paid',NULL)",(code,i))
+        c.commit()
+        d={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,i),'offerId':'offer','currency':'IDR','simulation':True,'totalPrice':300,'reservationState':'reserved','paymentState':'paid','payment':{'method':'simulated','reference':'PAY-QA','amount':300},'voucher':{'code':'V-1'}}
+        supported=False;posts=[]
+        def call(provider,method,path,key=None,body=None):
+            if path=='/capabilities':return {'provider':'hotel','contract':'0.2.0','durableStorage':True,'cancelSupported':supported}
+            if method=='GET':return dict(d)
+            posts.append(key);d.update(reservationState='cancelled',paymentState='partially_refunded',refundAmount=150)
+            return {'reservationState':'cancelled','paymentState':'partially_refunded','refundAmount':150}
+        now=lambda:'2026-11-30'
+        policy=lambda ticket,order:50 if ticket['status']=='PAID' else None
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'true'}),mock.patch.object(addons,'_call',side_effect=call):
+            _,error=basket_checkout.cancel_whole_basket(c,code,now,lambda *_:None)
+            self.assertEqual(error,'PRIMARY_CANCEL_NOT_ALLOWED');self.assertEqual(posts,[])
+            _,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertEqual(error,'ADDON_CANCEL_INCOMPLETE')
+            self.assertEqual(c.execute('SELECT status FROM bookings').fetchone()[0],'PAID')
+            supported=True
+            out,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertIsNone(error);self.assertEqual(out['status'],'CANCELLED');self.assertEqual(out['orderStatus'],'cancelled');self.assertEqual(out['order']['canonical']['paymentState'],'partially_refunded');self.assertEqual(out['addons'][0]['canonical']['refundState'],'done')
+            self.assertEqual(out['order']['refundedTotal'],200);self.assertEqual(out['order']['allocatedTotal'],200);self.assertEqual(out['order']['pendingAllocation'],0)
+            self.assertEqual(c.execute('SELECT refund_amount FROM bookings').fetchone()[0],50)
+            replay,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertEqual(replay,out);self.assertEqual(len(posts),1)
+
+
+    def test_whole_partial_basket_requires_refund_before_cancel(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        c.execute("CREATE TABLE bookings(code TEXT PRIMARY KEY,status TEXT,source TEXT,total INTEGER,refund_amount INTEGER,refund_reason TEXT,updated_at TEXT)")
+        basket_checkout.install(c)
+        code='WIS-PARTIAL';failed='a'*32;confirmed='b'*32
+        c.execute("INSERT INTO bookings VALUES(?,'PAID','web',100,0,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_orders VALUES(?,'fp','PARTIAL','paid','PAY-QA','simulated',100,450,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRMED','H-1',300,NULL,'{\"code\":\"V-1\"}','paid',NULL)",(code,confirmed))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'transport','offer2',50,'CONFIRM_FAILED','H-2',50,NULL,NULL,'unpaid',NULL)",(code,failed))
+        c.commit()
+        d={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,confirmed),'offerId':'offer','currency':'IDR','simulation':True,'totalPrice':300,'reservationState':'reserved','paymentState':'paid','payment':{'method':'simulated','reference':'PAY-QA','amount':300},'voucher':{'code':'V-1'}}
+        posts=[]
+        def call(provider,method,path,key=None,body=None):
+            if path=='/capabilities':return {'provider':'hotel','contract':'0.2.0','durableStorage':True,'cancelSupported':True}
+            if method=='GET':return dict(d)
+            posts.append(key);d.update(reservationState='cancelled',paymentState='partially_refunded',refundAmount=150)
+            return {'reservationState':'cancelled','paymentState':'partially_refunded','refundAmount':150}
+        now=lambda:'2026-11-30'
+        policy=lambda ticket,order:50 if ticket['status']=='PAID' else None
+        with mock.patch.dict(os.environ,{'BASKET_CANCEL_ENABLED':'true'}),mock.patch.object(addons,'_call',side_effect=call):
+            _,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertEqual(error,'CANCEL_NOT_READY');self.assertEqual(posts,[])
+            c.execute("INSERT INTO basket_refunds(booking_code,item_id,amount,refund_reference,verified_state,created_at) VALUES(?,?,50,'REF-FAILED','expired','now')",(code,failed));c.commit()
+            done,error=basket_checkout.cancel_whole_basket(c,code,now,policy)
+            self.assertIsNone(error);self.assertEqual(done['status'],'CANCELLED')
+            self.assertEqual(done['order']['refundedTotal'],250);self.assertEqual(done['order']['pendingAllocation'],0)
+            self.assertEqual(len(posts),1)
+            self.assertEqual(basket_checkout.cancel_whole_basket(c,code,now,policy)[0],done)
+            self.assertEqual(len(posts),1)
+
+    def test_canonical_unknown_is_not_success(self):
+        self.assertEqual(basket_checkout.canonical_order_status('PARTIAL',[{'state':'CONFIRM_UNKNOWN'}]),'pending_confirmation')
+        self.assertEqual(basket_checkout.canonical_order_status('PARTIAL',[{'state':'CONFIRM_FAILED'}]),'partially_fulfilled')
+        line={'state':'CONFIRM_UNKNOWN','paymentState':'unknown','settlementState':'pending'}
+        self.assertIsNone(basket_checkout.canonical_line(line,None,None)['reservationState'])
+        self.assertIsNone(basket_checkout.canonical_line(line,None,None)['paymentState'])
+
+
+class TestScheduledBasketRecovery(unittest.TestCase):
+    def test_durable_deadline_auto_refund_and_no_duplicate(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        basket_checkout.install(c)
+        code='RECOVERY-QA';iid='c'*32
+        c.execute("INSERT INTO basket_orders VALUES(?,'fp','PREPARING','unpaid','PAY-QA','simulated',100,400,NULL,'now')",(code,))
+        c.execute("INSERT INTO basket_items VALUES(?,?,'hotel','offer',300,'CONFIRM_UNKNOWN','H-1',300,NULL,NULL,'unpaid',NULL)",(code,iid))
+        c.execute("UPDATE basket_orders SET state='UNKNOWN',payment_state='paid' WHERE booking_code=?",(code,));c.commit()
+        j=c.execute('SELECT * FROM basket_recovery').fetchone()
+        self.assertEqual(j['deadline_ms']-j['started_ms'],1800000);self.assertEqual(j['next_attempt_ms']-j['started_ms'],120000)
+        d={'holdId':'H-1','provider':'hotel','externalRef':basket_checkout._ref(code,iid),'offerId':'offer','reservationState':'expired','paymentState':'unpaid','totalPrice':300}
+        now=lambda:'2026-11-30'
+        with mock.patch.dict(os.environ,{'BASKET_RECOVERY_ENABLED':'true','BOOKING_EVENT_SCOPE':'staging'}),mock.patch.object(addons,'_call',return_value=d) as provider:
+            self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['next_attempt_ms']-1)['processed'],0)
+            self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['next_attempt_ms'])['processed'],1)
+            self.assertEqual(c.execute('SELECT state FROM basket_recovery').fetchone()[0],'done')
+            self.assertEqual(c.execute('SELECT amount FROM basket_refunds').fetchone()[0],300)
+            self.assertTrue(all(x.args[1]=='GET' for x in provider.call_args_list))
+            count=provider.call_count
+            self.assertEqual(basket_checkout.scheduled_recovery(c,now,clock=lambda:j['deadline_ms'])['processed'],0)
+            self.assertEqual(provider.call_count,count)
+
+
+    def test_expired_recovery_escalates_without_provider_mutation_or_refund(self):
+        c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row;self.addCleanup(c.close)
+        basket_checkout.install(c)
+        c.execute("INSERT INTO basket_orders VALUES('OVERDUE','fp','PREPARING','unpaid','PAY-OVERDUE','simulated',100,400,NULL,'now')")
+        c.execute("UPDATE basket_orders SET state='UNKNOWN',payment_state='paid'");c.commit()
+        deadline=c.execute('SELECT deadline_ms FROM basket_recovery').fetchone()[0]
+        with mock.patch.dict(os.environ,{'BASKET_RECOVERY_ENABLED':'true','BOOKING_EVENT_SCOPE':'staging'}),mock.patch.object(addons,'_call') as provider:
+            self.assertEqual(basket_checkout.scheduled_recovery(c,lambda:'now',clock=lambda:deadline)['processed'],0)
+            self.assertEqual(c.execute('SELECT state FROM basket_recovery').fetchone()[0],'manual_required')
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM basket_refunds').fetchone()[0],0)
+            provider.assert_not_called()
+
+
+class FinalContractRefundProofTests(unittest.TestCase):
+    def test_refund_must_be_a_safe_idr_integer(self):
+        limit = 9_007_199_254_740_991
+        def proof(amount, total):
+            return basket_checkout._cancel_amount({'reservationState': 'cancelled',
+                'paymentState': 'refunded', 'refundAmount': amount}, total)
+        self.assertEqual(proof(limit, limit), (limit, 'refunded'))
+        self.assertIsNone(proof(limit+1, limit+1))
+        self.assertIsNone(proof(True, 1))
+        self.assertIsNone(proof(1.0, 1))

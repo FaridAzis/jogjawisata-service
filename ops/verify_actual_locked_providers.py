@@ -4,22 +4,72 @@ No live provider data, no production writes, no fake provider responses.
 """
 import os
 import sqlite3
-from datetime import date,timedelta
+import sys
+from datetime import date,timedelta,datetime,timezone
 from secrets import token_hex
 
 assert not os.environ.get('VERCEL') and not os.environ.get('TURSO_DATABASE_URL') and not os.environ.get('TURSO_AUTH_TOKEN')
 assert os.path.isabs(os.environ['DB_PATH'])
 token=os.environ['QA_TOKEN']
 event=os.environ['QA_EVENT']
+reader=os.environ['QA_EVENT_WISATA_READER']
+transport_event=os.environ['QA_EVENT_WISATA_TRANSPORT']
+assert len({reader,event,transport_event})==3
 os.environ.update(SECRET_KEY=token_hex(32),ADMIN_PASSWORD='',ADMIN_TOKEN=token_hex(32),
     ADDON_ENABLED='true',ADDON_ALLOW_LOCAL='1',ADDON_HOTEL_URL='http://127.0.0.1:8781',
     ADDON_TRANSPORT_URL='http://127.0.0.1:8782',ADDON_HOTEL_TOKEN=token,ADDON_TRANSPORT_TOKEN=token,
-    BOOKING_EVENT_SCOPE='staging',BOOKING_EVENT_HOTEL_TOKEN=event,BOOKING_EVENT_TRANSPORT_TOKEN=event,
-    BOOKING_EVENT_FEED_KEYS='hotel:'+event)
+    BOOKING_EVENT_SCOPE='staging',BOOKING_EVENT_HOTEL_TOKEN=event,BOOKING_EVENT_TRANSPORT_TOKEN=transport_event,
+    BOOKING_EVENT_CANONICAL_ENABLED='true',
+    BOOKING_EVENT_FEED_KEYS='hotel:'+reader)
 import app as wisata
 import addons
 import booking_events
 import basket_checkout
+
+def verify_e1(c, auth, dest):
+    # E1 rehearsal: two distinct lines per peer on the same primary ticket.
+    # Disposable local state only: this cannot satisfy the real staging gate.
+    four_day=(date.today()+timedelta(days=85)).isoformat()
+    ticket4=c.post('/api/v1/bookings',json={'destination_id':dest,'visit_date':four_day,'qty':1},headers=auth)
+    assert ticket4.status_code==201
+    base4='/api/v1/bookings/'+ticket4.json['code']
+    picks4=[]
+    for peer in ('hotel','transport'):
+        offers4=c.get(base4+'/addon-offers?provider='+peer,headers=auth).json['offers']
+        selected=[]
+        for offer4 in offers4:
+            if offer4['remaining']>=1 and offer4['resourceId'] not in [x['resourceId'] for x in selected]:
+                selected.append(offer4)
+            if len(selected)==2: break
+        assert len(selected)==2,peer+' requires two independent fixture resources'
+        picks4.extend((peer,o) for o in selected)
+    payload4={'payment':{'method':'qris'},'consent':True,'customer':{'phone':'081234567890'},
+        'addons':[{'provider':p,'offerId':o['offerId'],'expectedTotalPrice':o['totalPrice']} for p,o in picks4]}
+    result4=c.post(base4+'/checkout',json=payload4,headers=auth)
+    data4=result4.json or {}
+    assert result4.status_code==200 and data4.get('status')=='CONFIRMED', ('four-line checkout',result4.status_code,data4.get('status'))
+    order4=data4['order']; lines4=data4['addons']
+    assert len(lines4)==4 and all(sum(i['provider']==p for i in lines4)==2 for p in ('hotel','transport'))
+    assert order4['paymentState']=='paid' and order4['allocatedTotal']==order4['totalPrice']==ticket4.json['total']+sum(o['totalPrice'] for _,o in picks4)
+    assert order4['pendingAllocation']==0 and order4['paymentReference']
+    for item in lines4:
+        assert item['paymentState']=='paid' and item['voucher']['code']
+        persisted=addons._call(item['provider'],'GET','/holds/'+item['holdId'])
+        receipt=persisted['payment']
+        assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
+        assert receipt['reference']==order4['paymentReference'] and receipt['method']=='simulated'
+        assert receipt['amount']==item['totalPrice']
+    def stock4():
+        for peer,selected in picks4:
+            fresh=c.get(base4+'/addon-offers?provider='+peer,headers=auth).json['offers']
+            item=next((o for o in fresh if o['resourceId']==selected['resourceId']),None)
+            assert (item['remaining'] if item else 0)==selected['remaining']-1
+    stock4()
+    replay4=c.post(base4+'/checkout',json=payload4,headers=auth)
+    assert replay4.status_code==200 and replay4.json['addons']==lines4
+    assert replay4.json['order']['paymentReference']==order4['paymentReference']
+    stock4()
+    print('PASS E1 LOCAL WIS: primary ticket + two hotel + two transport lines; exact receipt allocation, stock, replay')
 
 def run():
     # Only override the event origin map in this isolated test interpreter.
@@ -35,6 +85,9 @@ def run():
     with sqlite3.connect(wisata.DB) as db:
         db.row_factory=sqlite3.Row
         dest=db.execute("SELECT id FROM destinations WHERE region='kabupaten-sleman' ORDER BY id LIMIT 1").fetchone()['id']
+    if '--e1-only' in sys.argv:
+        verify_e1(c, auth, dest)
+        return
     ticket=c.post('/api/v1/bookings',json={'destination_id':dest,'visit_date':day,'qty':1},headers=auth)
     assert ticket.status_code==201
     code=ticket.json['code']
@@ -59,11 +112,17 @@ def run():
     order=result.json['order']
     assert order['allocatedTotal']==order['totalPrice']==ticket.json['total']+room['totalPrice']+offer['totalPrice']
     assert order['pendingAllocation']==0
+    receipts={}
     for peer,selected in [('hotel',room),('transport',offer)]:
         item=lines[peer]
         assert item['paymentState']=='paid' and item['voucher']['code']
         persisted=addons._call(peer,'GET','/holds/'+item['holdId'])
-        assert persisted.get('payment')=={'method':'simulated','reference':order['paymentReference'],'amount':selected['totalPrice']}
+        receipt=persisted.get('payment')
+        assert isinstance(receipt,dict) and set(receipt)=={'method','reference','amount','paidAt'}, (peer,'payment schema mismatch')
+        assert {k:receipt[k] for k in ('method','reference','amount')}=={'method':'simulated','reference':order['paymentReference'],'amount':selected['totalPrice']}
+        assert isinstance(receipt['paidAt'],str) and receipt['paidAt'].endswith('Z')
+        assert datetime.fromisoformat(receipt['paidAt'].replace('Z','+00:00')).utcoffset()==timedelta(0)
+        receipts[peer]=receipt
         assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
     def assert_stock():
         for peer,selected in [('hotel',room),('transport',offer)]:
@@ -74,6 +133,8 @@ def run():
     replay=c.post(base+'/checkout',json=payload,headers=auth)
     assert replay.status_code==200 and replay.json['addons']==result.json['addons']
     assert replay.json['order']['paymentReference']==order['paymentReference']
+    for peer,item in lines.items():
+        assert addons._call(peer,'GET','/holds/'+item['holdId'])['payment']==receipts[peer], (peer,'receipt changed after replay')
     assert_stock()
     print('PASS actual three-service origin checkout, common payment reference, exact allocation, both vouchers, stock and replay')
     # Contract 0.2 release cannot undo a confirmed paid reservation.
@@ -86,6 +147,7 @@ def run():
             raise AssertionError(peer+' accepted release of a confirmed hold')
         persisted=addons._call(peer,'GET','/holds/'+item['holdId'])
         assert persisted['reservationState']=='reserved' and persisted['paymentState']=='paid'
+        assert persisted['payment']==receipts[peer], (peer,'receipt changed after rejected release')
     for route,body in [('/cancel',{}),('/refund',{}),('/addons/refund',{'itemIds':[lines['hotel']['itemId']],'consent':True})]:
         denied=c.post(base+route,json=body,headers=auth)
         assert denied.status_code==409, (route,denied.status_code)
@@ -122,6 +184,7 @@ def run():
         assert c.post(other_base+'/cancel',headers=auth).status_code==200
     print('PASS actual unpaid hold compensation, authoritative read, no charge and replay preserves stock')
 
+    import json
     with sqlite3.connect(wisata.DB) as db:
         db.row_factory=sqlite3.Row
         for peer in ('hotel','transport'):
@@ -129,7 +192,11 @@ def run():
             assert synced['status']=='ok' and synced['received']>0
             assert booking_events.revisions(db)[peer]>0
             assert booking_events.sync_peer(db,peer)['received']==0
-            assert db.execute('SELECT COUNT(*) FROM booking_event_inbox WHERE provider=?',(peer,)).fetchone()[0]>0
+            events=[json.loads(row[0]) for row in db.execute('SELECT payload FROM booking_event_inbox WHERE provider=? ORDER BY sequence',(peer,))]
+            assert events and all(e['schemaVersion']=='1' and e['sequence']>=1000000000000 for e in events), peer
+            assert {'awaiting_payment','reserved','released'} <= {e['status'] for e in events}, peer
+            assert any(e['status']=='reserved' and e['paymentState']=='paid' for e in events), peer
+            print('PASS canonical v1 hold, release and paid events from '+peer+' -> Wisata')
     # Exercise a real staff stock change on the disposable Transport instance.
     # Restore the original stock before other origin checkout scenarios.
     import urllib.request
@@ -176,10 +243,13 @@ def run():
         assert booking_events.sync_catalog_peer(db,'transport')['received']==1
     assert_stock()
     print('PASS actual Hotel catalogue and Transport staff stock invalidations -> Wisata scoped inbox and authoritative offers')
-    feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event})
-    assert feed.status_code==200 and any(e['status']=='PAID' and e['resourceId']==str(dest) for e in feed.json['events'])
+    assert c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+event}).status_code==401
+    feed=c.get('/api/v1/interop/booking-events',headers={'Authorization':'Bearer '+reader})
+    assert feed.status_code==200 and any(e['status']=='reserved' and e['paymentState']=='paid' and e['resourceId']==str(dest) for e in feed.json['events'])
+    assert all(e['schemaVersion']=='1' for e in feed.json['events'])
     print('PASS actual Hotel and Transport HTTP event feeds -> Wisata persistent inbox, cursor replay; Wisata committed outbox')
-    print('LIMIT: pre-confirm hold event coverage and reverse consumer paths not established; no remote HTTPS acceptance')
+    verify_e1(c, auth, dest)
+    print('LIMIT: canonical local event verification; actual scheduler lag and remote HTTPS acceptance not established')
 
 if __name__=='__main__':
     run()

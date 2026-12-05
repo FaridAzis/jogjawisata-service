@@ -1,0 +1,3 @@
+# Canonical monitor candidate
+
+GET /api/v1/interop/log accepts correlationId, after (20-digit opaque local cursor), limit 1–1000 and Accept: text/csv. Existing staff access or separate INTEROP_LOG_READ_TOKEN required. No raw request/response, credentials or contact fields. Canonical rows have 90-day visibility and are pruned on log writes; existing legacy staff snapshot is separate. Migration is installed by app schema initialization. Event receiver records only committed rows. Unknown correlation remains null. Retry count is zero for individual observed calls; full retry sequence and cron-without-request coverage require staging validation. No production flags or credentials set.

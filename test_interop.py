@@ -8,6 +8,22 @@ app.app.config['TESTING'] = True
 client = app.app.test_client()
 
 class TestPhase1Interop(unittest.TestCase):
+    def test_trip_readonly_scope(self):
+        import hashlib
+        token = 'jtr_ro_' + 'a' * 48
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        check = app._trip_readonly_valid
+        now = 1796184000
+        expiry = '1796187600'
+        for route in ('capabilities', 'offers'):
+            self.assertTrue(check(token, digest, expiry, now, 'GET', '/api/v1/interop/' + route))
+        for route in ('holds', 'booking-events', 'catalog-events', 'offers/'):
+            self.assertFalse(check(token, digest, expiry, now, 'GET', '/api/v1/interop/' + route))
+        self.assertFalse(check(token, digest, expiry, now, 'POST', '/api/v1/interop/offers'))
+        self.assertFalse(check(token, digest, expiry, int(expiry), 'GET', '/api/v1/interop/offers'))
+        self.assertFalse(check(token, '0' * 64, expiry, now, 'GET', '/api/v1/interop/offers'))
+        self.assertFalse(app._trip_staging_readonly(token))
+
     def test_01_v1_and_legacy_paths_match(self):
         # Health check
         r_legacy = client.get('/api/health')

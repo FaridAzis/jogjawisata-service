@@ -1,6 +1,12 @@
 name: Canonical checker - dedicated remote Turso staging
 on:
   workflow_dispatch:
+    inputs:
+      contract:
+        description: 'Select pinned checker for isolated remote storage only'
+        type: choice
+        options: ['legacy', 'final']
+        default: legacy
   push:
     branches: [main]
     paths: ['.github/workflows/provider-contract-remote-staging.yml']
@@ -22,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Sapexxx/jogjatrip-itinerary
-          ref: b269f1b2e53d032ab3bb4b97796aa2bccb157fe5
+          ref: ${{ inputs.contract == 'final' && '2b6e8f2f830761bbcf41d06a920dc1f538a052c1' || 'b269f1b2e53d032ab3bb4b97796aa2bccb157fe5' }}
           path: canonical
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -40,6 +46,7 @@ jobs:
           STAGING_HOST: ${{ vars.TURSO_STAGING_APPROVED_HOST }}
           PRODUCTION_HOST: ${{ vars.TURSO_PRODUCTION_HOST }}
           TURSO_TRANSPORT: http
+          CHECKER_CONTRACT: ${{ inputs.contract || 'legacy' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -57,6 +64,11 @@ jobs:
           assert os.environ['TURSO_AUTH_TOKEN'].strip()
           a,b=token_hex(32),token_hex(32)
           os.environ.update(TURSO_DATABASE_URL='libsql://'+approved,PARTNER_KEYS=f'hotel:{a},transport:{b}',INTEROP_OFFER_SIGNING_KEY=token_hex(32),SECRET_KEY=token_hex(32),ADMIN_PASSWORD='',ADMIN_TOKEN=token_hex(32))
+          mode=os.environ['CHECKER_CONTRACT']
+          assert mode in ('legacy','final')
+          reader=token_hex(32)
+          if mode=='final':
+              os.environ.update(INTEROP_CANCEL_ENABLED='true',BOOKING_EVENT_CANONICAL_ENABLED='true',BOOKING_EVENT_FEED_KEYS='hotel:'+reader)
           root=Path(os.environ['ROOT'])
           with tempfile.TemporaryDirectory() as directory:
               fallback=Path(directory)/'forbidden.sqlite'
@@ -73,15 +85,27 @@ jobs:
                   else: raise AssertionError('Remote-backed provider unavailable')
                   req=urllib.request.Request('http://127.0.0.1:8787/api/v1/interop/capabilities',headers={'Authorization':'Bearer '+a})
                   with urllib.request.urlopen(req,timeout=30) as r:
-                      assert json.load(r)['durableStorage'] is True
+                      caps=json.load(r)
+                      assert caps['durableStorage'] is True
+                      if mode=='final':
+                          assert all(caps.get(k) is True for k in ('paymentSupported','cancelSupported','bookingEvents'))
                   assert not fallback.exists()
                   # Checker sees only disposable academic inventory in dedicated staging DB.
                   # It receives fixture partner tokens, never the database credential.
                   checker_env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','TZ','CI')}
-                  result=subprocess.run(['node',str(root/'canonical/tools/interop-contract-check.mjs'),'--base','http://127.0.0.1:8787','--token',a,'--token2',b,'--entity','tourist_attraction','--region','diy:kabupaten-sleman','--start',(date.today()+timedelta(days=60)).isoformat(),'--confirm'],env=checker_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=240)
+                  args=['node',str(root/'canonical/tools/interop-contract-check.mjs'),'--base','http://127.0.0.1:8787','--token',a,'--token2',b,'--entity','tourist_attraction','--region','diy:kabupaten-sleman','--start',(date.today()+timedelta(days=90 if mode=='final' else 60)).isoformat(),'--confirm']
+                  if mode=='final':
+                      args.extend(['--fixture','--staging-ack','http://127.0.0.1:8787','--event-token',reader])
+                  result=subprocess.run(args,env=checker_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=240)
                   (root/'contract-remote-evidence.txt').write_text(result.stdout)
                   print(result.stdout)
-                  assert result.returncode==0 and '26 passed, 0 failed, 0 skipped' in result.stdout, 'Exact canonical checker must pass all 26 checks'
+                  assert result.returncode==0
+                  if mode=='legacy':
+                      assert '26 passed, 0 failed, 0 skipped' in result.stdout
+                  else:
+                      assert '0 failed, 0 skipped' in result.stdout
+                      for proof in ('PASS  11 event page 0','PASS  13 empty-confirm cancellation reconciles via GET','PASS  13 reserved cancellation reconciles via GET'):
+                          assert proof in result.stdout, proof
                   assert not fallback.exists()
                   print('PASS canonical checker on loopback with actual remote Turso storage; not HTTPS acceptance')
               finally:

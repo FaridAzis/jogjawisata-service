@@ -32,7 +32,7 @@ DEFINITE = {
     400: {'CONSENT_REQUIRED', 'VALIDATION_ERROR', 'INVALID_REQUEST', 'INVALID_IDEMPOTENCY_KEY', 'INVALID_EXTERNAL_REF', 'INVALID_HOLD',
           'INVALID_CUSTOMER', 'INVALID_QUANTITY', 'BAD_JSON', 'IDEMPOTENCY_REQUIRED', 'INVALID_PAYMENT', 'PAYMENT_NOT_SUPPORTED'},
     401: {'UNAUTHORIZED', 'INVALID_TOKEN'},
-    409: {'NOT_AVAILABLE', 'HOLD_EXPIRED', 'HOLD_RELEASED', 'HOLD_NOT_ACTIVE', 'ALREADY_CONFIRMED'},
+    409: {'NOT_AVAILABLE', 'HOLD_EXPIRED', 'HOLD_RELEASED', 'HOLD_NOT_ACTIVE', 'ALREADY_CONFIRMED', 'CANCEL_NOT_ALLOWED', 'IDEMPOTENCY_CONFLICT'},
     415: {'UNSUPPORTED_MEDIA_TYPE'}, 422: {'INVALID_OFFER'}, 503: {'INTEROP_NOT_CONFIGURED'},
 }
 
@@ -70,6 +70,9 @@ def configured():
 def _http(method, url, headers, body, timeout):
     """Replaceable in tests. Returns (status, parsed_json_or_None)."""
     data = None if body is None else json.dumps(body).encode()
+    # Identify this service honestly, consistently with integrations.DEFAULT_HEADERS.
+    # Never impersonate a browser or change redirect/authentication policy.
+    headers = {**headers, 'User-Agent': 'WisataJogja/1.0 (interoperabilitas; layanan Wisata)'}
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     opener = urllib.request.build_opener(_NoRedirect)
     try:
@@ -99,6 +102,7 @@ def _call(provider, method, path, key=None, body=None, query=None):
     headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + token}
     trace=interop_monitor.trace_header()
     if trace: headers['X-Trace-ID']=trace
+    headers.update(interop_monitor.outgoing_trace_headers())
     if key:
         headers['Idempotency-Key'] = key
     if body is not None:
@@ -127,7 +131,7 @@ def _day(d, n):
 
 def check_ready(provider):
     d = _call(provider, 'GET', '/capabilities')
-    ok = (d.get('contract') == '0.2.0' and d.get('provider') == provider and d.get('holds') is True and d.get('durableStorage') is True
+    ok = (d.get('contract') in ('0.2.0', '0.3.0') and d.get('provider') == provider and d.get('holds') is True and d.get('durableStorage') is True
           and d.get('holdTtlMinutes') == 15 and PROVIDERS[provider]['entity'] in (d.get('entityTypes') or []))
     if not ok:
         raise Rejected(503, 'NOT_READY')

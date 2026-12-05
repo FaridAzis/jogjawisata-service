@@ -1,0 +1,77 @@
+name: Contract 0.3 final - isolated local wisata provider
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main, feat/locked-business-checkout]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wisata
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Sapexxx/jogjatrip-itinerary
+          ref: 2b6e8f2f830761bbcf41d06a920dc1f538a052c1
+          path: canonical
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          (cd canonical/tools && npm ci --no-audit --no-fund)
+          pip install -r wisata/requirements.txt
+      - name: Test final contract with event feed and isolated paid and legacy cancellation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          STATE=$(mktemp -d "$ROOT/.wisata-fixture-XXXXXXXX")
+          PID=
+          cleanup() {
+            if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; fi
+            rm -rf "$STATE"
+          }
+          trap cleanup EXIT
+          TOKEN_A=local-fixture-partner-a-0123456789
+          TOKEN_B=local-fixture-partner-b-0123456789
+          export DB_PATH="$STATE/wisata.sqlite"
+          # Fixture-only filesystem persistence; not proof of remote durability.
+          export INTEROP_DURABLE_STORAGE=true INTEROP_CANCEL_ENABLED=true
+          unset TURSO_DATABASE_URL TURSO_AUTH_TOKEN VERCEL
+          EVENT_READER=local-fixture-event-reader-0123456789
+          export PARTNER_KEYS="hotel:$TOKEN_A,transport:$TOKEN_B"
+          export BOOKING_EVENT_CANONICAL_ENABLED=true BOOKING_EVENT_FEED_KEYS="hotel:$EVENT_READER"
+          export INTEROP_OFFER_SIGNING_KEY=local-only-contract-signing-key-0123456789
+          export SECRET_KEY=local-only-contract-session-key-0123456789
+          cd "$ROOT/wisata"
+          python -c 'import app; app.app.run(host="127.0.0.1",port=8787,debug=False,use_reloader=False)' > "$STATE/server.log" 2>&1 &
+          PID=$!
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8787/api/v1/health >/dev/null 2>&1; then READY=1; break; fi
+            if ! kill -0 "$PID" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then cat "$STATE/server.log"; exit 1; fi
+          cd "$ROOT/canonical"
+          curl -fsS -H "Authorization: Bearer $TOKEN_A" http://127.0.0.1:8787/api/v1/interop/capabilities | python -c 'import json,sys; c=json.load(sys.stdin); assert c["durableStorage"] is True and c["cancelSupported"] is True and c["paymentSupported"] is True and c["bookingEvents"] is True'
+          node tools/interop-contract-check.mjs --base http://127.0.0.1:8787 --fixture --staging-ack http://127.0.0.1:8787 --token "$TOKEN_A" --token2 "$TOKEN_B" --event-token "$EVENT_READER" --entity tourist_attraction --region diy:kabupaten-sleman --confirm | tee "$ROOT/contract-final.txt"
+          grep -F "PASS  11 event page 0" "$ROOT/contract-final.txt"
+          grep -F "0 failed, 0 skipped" "$ROOT/contract-final.txt"
+          grep -F "PASS  13 empty-confirm cancellation reconciles via GET" "$ROOT/contract-final.txt"
+          grep -F "PASS  13 reserved cancellation reconciles via GET" "$ROOT/contract-final.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wisata-final-contract-local-evidence
+          path: contract-*.txt
+          if-no-files-found: ignore

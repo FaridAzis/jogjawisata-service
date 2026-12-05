@@ -1,11 +1,12 @@
 """Wisata Jogja - Backend REST API (Flask + SQLite). Jalankan: python app.py"""
-import hashlib, hmac, json, os, random, re, sqlite3, string, time, uuid
+import hashlib, hmac, json, os, random, re, sqlite3, string, threading, time, uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import webhooks
 import basket_checkout
 import booking_events
 import interop_monitor
+import interop_log
 import integrations
 import db_turso
 
@@ -15,6 +16,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 # ── Konfigurasi ────────────────────────────────────────────────────────────────
 IS_VERCEL = bool(os.environ.get('VERCEL'))
+STAGING_RUNTIME = IS_VERCEL and os.getenv('WISATA_STAGING_ONLY') == 'true'
 ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '' if IS_VERCEL else 'admin123')
 DB = os.getenv('DB_PATH', '/tmp/wisata.db' if IS_VERCEL else 'wisata.db')
 SECRET_KEY = os.getenv('SECRET_KEY', '')
@@ -126,7 +128,9 @@ def init():
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_source_external_ref ON bookings(source, external_ref) WHERE external_ref IS NOT NULL")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_idempotency ON bookings(source, idempotency_key) WHERE idempotency_key IS NOT NULL")
         basket_checkout.install(c)
+        interop.install_cancel(c)
         booking_events.install(c)
+        booking_events.install_canonical(c)
         booking_events.install_catalog(c)
         interop_monitor.install(c)
         # Keep migration and seed in the same transaction.
@@ -202,9 +206,15 @@ def handle_cors_and_request_id(response):
     req_id = getattr(g, 'request_id', None) or str(uuid.uuid4())
     response.headers['X-Request-Id'] = req_id
     response.headers['X-Trace-ID'] = interop_monitor.trace_header() or req_id
-    if re.match(r'^/api(?:/v1)?/interop/',request.path):
-        interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner())
-    if getattr(g,'interop_records',[]) and (not IS_VERCEL or db_turso.is_durable()):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    # Canonical staging GET must not persist even best-effort interop telemetry.
+    # Preserve ordinary traces for every other route and environment.
+    reader_get = STAGING_RUNTIME and request.method == 'GET' and request.path == '/api/v1/interop/booking-events'
+    if not reader_get and re.match(r'^/api(?:/v1)?/interop/',request.path):
+        interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner(),db)
+    if (getattr(g,'interop_records',[]) or getattr(g,'canonical_logs',[])) and (not STAGING_RUNTIME or _staging_initialized) and (not IS_VERCEL or db_turso.is_durable()):
         interop_monitor.flush(lambda: db_turso.connect(DB))
     
     cors_env = os.environ.get('CORS_ORIGINS', '').strip()
@@ -259,16 +269,137 @@ def parse_partner_keys():
 # Run once at startup
 parse_partner_keys()
 
+# New staging credentials can be provisioned without reading or replacing the
+# legacy PARTNER_KEYS secret. They map to the existing provider identities.
+def _staging_partner_keys(legacy):
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()):
+        return {}
+    names = {peer: 'WISATA_STAGING_' + peer.upper() + '_PARTNER_TOKEN'
+             for peer in ('hotel', 'transport')}
+    keys = {peer: os.getenv(name, '') for peer, name in names.items()}
+    keys = {peer: key for peer, key in keys.items() if key}
+    if any(not 32 <= len(key) <= 256 or not key.isascii()
+           or any(c.isspace() or ord(c) < 33 for c in key) for key in keys.values()):
+        return {}
+    other = set(legacy.values()) | {ADMIN_TOKEN, SECRET_KEY}
+    for name, value in os.environ.items():
+        if name == 'BOOKING_EVENT_FEED_KEYS':
+            other.update(x.split(':', 1)[1].strip() for x in value.split(',') if ':' in x)
+        elif name not in names.values() and name.endswith(('_TOKEN', '_SECRET', '_PASSWORD', '_SIGNING_KEY')):
+            other.add(value)
+    if len(set(keys.values())) != len(keys) or set(keys.values()) & other:
+        return {}
+    return keys
+
+
+def _staging_readonly_qa(token):
+    # An expiring digest, not a reusable partner credential. No hold, event,
+    # legacy partner or admin route is authorized by this isolated principal.
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()
+            and request.host == 'jogjawisata-interop-staging.vercel.app'
+            and request.method == 'GET'
+            and request.path in ('/api/v1/interop/capabilities', '/api/v1/interop/offers')):
+        return False
+    digest = os.getenv('WISATA_STAGING_READONLY_QA_SHA256', '')
+    expires = os.getenv('WISATA_STAGING_READONLY_QA_EXPIRES_AT', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', digest) or not re.fullmatch(r'[0-9]{10}', expires):
+        return False
+    if not 0 < int(expires) - time.time() <= 1800:
+        return False
+    if not re.fullmatch(r'[A-Za-z0-9_-]{48}', token):
+        return False
+    return hmac.compare_digest(hashlib.sha256(token.encode('ascii')).hexdigest(), digest)
+
+
+def _staging_hold_qa(token):
+    # Unique, expiring identities restricted to unpaid QA holds. No confirm,
+    # cancellation, event feed, legacy, or admin access; no existing keys used.
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and os.getenv('INTEROP_CANCEL_ENABLED') == 'false'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()
+            and request.host == 'jogjawisata-interop-staging.vercel.app'):
+        return None
+    expires = os.getenv('WISATA_STAGING_HOLD_QA_EXPIRES_AT', '')
+    if not re.fullmatch(r'[0-9]{10}', expires) or not 0 < int(expires) - time.time() <= 1800:
+        return None
+    if not re.fullmatch(r'[A-Za-z0-9_-]{48}', token):
+        return None
+    a = os.getenv('WISATA_STAGING_HOLD_QA_A_SHA256', '')
+    b = os.getenv('WISATA_STAGING_HOLD_QA_B_SHA256', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', a) or not re.fullmatch(r'[0-9a-f]{64}', b) or a == b:
+        return None
+    digest = hashlib.sha256(token.encode('ascii')).hexdigest()
+    if hmac.compare_digest(digest, a):
+        role = 'a'
+    elif hmac.compare_digest(digest, b):
+        role = 'b'
+    else:
+        return None
+    path, method = request.path, request.method
+    allowed = method == 'GET' and (path in ('/api/v1/interop/capabilities', '/api/v1/interop/offers')
+        or re.fullmatch(r'/api/v1/interop/holds/WJ-[A-Z0-9]{8}', path))
+    if role == 'a' and method == 'POST':
+        if re.fullmatch(r'/api/v1/interop/holds/WJ-[A-Z0-9]{8}/release', path):
+            allowed = True
+        elif path == '/api/v1/interop/holds':
+            body = request.get_json(silent=True)
+            allowed = isinstance(body, dict) and body.get('externalRef') == 'QA-' + a[:24] and body.get('quantity') == 1 and body.get('customer') == {
+                'name': 'Dummy QA', 'email': 'qa-dummy@example.test', 'phone': '081234567890'}
+    return 'qa-hold-' + digest[:24] if allowed else None
+
+
+def _trip_readonly_valid(token, digest, expires, now, method, path):
+    if method != 'GET' or path not in ('/api/v1/interop/capabilities', '/api/v1/interop/offers'):
+        return False
+    if not re.fullmatch(r'jtr_ro_[A-Za-z0-9_-]{48}', token) or not re.fullmatch(r'[a-f0-9]{64}', digest) or not re.fullmatch(r'[0-9]{10}', expires):
+        return False
+    if not 0 < int(expires) - now <= 86400:
+        return False
+    return hmac.compare_digest(hashlib.sha256(token.encode('ascii')).hexdigest(), digest)
+
+
+def _trip_staging_readonly(token):
+    if not (STAGING_RUNTIME and IS_VERCEL
+            and os.getenv('VERCEL_ENV') == 'production'
+            and os.getenv('WISATA_STAGING_ONLY') == 'true'
+            and os.getenv('BOOKING_EVENT_SCOPE') == 'staging'
+            and db_turso.TURSO_DATABASE_URL == 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+            and db_turso.is_turso_configured()
+            and request.host == 'jogjawisata-interop-staging.vercel.app'):
+        return False
+    return _trip_readonly_valid(token, os.getenv('TRIP_STAGING_READONLY_SHA256', ''), os.getenv('TRIP_STAGING_READONLY_EXPIRES_AT', ''), time.time(), request.method, request.path)
+
+
 def current_partner():
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Bearer '):
         return None
     token = auth[7:].strip()
+    if token.startswith('jtr_ro_'):
+        return 'trip-readonly' if _trip_staging_readonly(token) else None
     partner_map = parse_partner_keys()
     for partner, key in partner_map.items():
         if hmac.compare_digest(key, token):
             return partner
-    return None
+    for partner, key in _staging_partner_keys(partner_map).items():
+        if hmac.compare_digest(key, token):
+            return partner
+    if _staging_readonly_qa(token):
+        return 'qa-readonly'
+    return _staging_hold_qa(token)
 
 def check_partner_rate_limit(partner_name):
     now = time.time()
@@ -348,11 +479,18 @@ def expire_stale():
     - PAID dengan pending_visit_date lewat waktu -> buang pending, tanggal lama tetap
     """
     now = now_iso()
-    db().execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE status='PENDING' AND expires_at IS NOT NULL AND expires_at < ?",
-        (now, now))
-    db().execute("UPDATE bookings SET pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, updated_at=? WHERE status='PAID' AND pending_visit_date IS NOT NULL AND expires_at IS NOT NULL AND expires_at < ?",
-        (now, now))
-    db().commit()
+    conn = db()
+    pending = "status='PENDING' AND expires_at IS NOT NULL AND expires_at < ?"
+    reschedule = "status='PAID' AND pending_visit_date IS NOT NULL AND expires_at IS NOT NULL AND expires_at < ?"
+    # Avoid taking a remote write lock for every request when there is no work.
+    # UPDATE predicates are rechecked by SQLite; a newly expired row is handled
+    # on the next request, and sold() independently excludes expired holds.
+    if not conn.execute("SELECT 1 FROM bookings WHERE ("+pending+") OR ("+reschedule+") LIMIT 1",
+                        (now, now)).fetchone():
+        return
+    conn.execute("UPDATE bookings SET status='EXPIRED', updated_at=? WHERE "+pending, (now, now))
+    conn.execute("UPDATE bookings SET pending_visit_date=NULL, pending_unit_price=NULL, due_amount=NULL, expires_at=NULL, updated_at=? WHERE "+reschedule, (now, now))
+    conn.commit()
 
 def sold(dest_id, day, exclude=None):
     """Kuota terjual = PAID + PENDING yang belum kedaluwarsa."""
@@ -426,6 +564,7 @@ def health():
         "status": "ok",
         "service": "wisata",
         "version": "1.0.0",
+        **({"scope":"process_liveness","databaseInitialized":_staging_initialized} if STAGING_RUNTIME else {}),
         "time": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     })
 
@@ -839,6 +978,8 @@ def addon_offers(code):
     if not can_modify_booking(r): return err('Akses ditolak', 403)
     provider = request.args.get('provider', '')
     if provider not in addons.PROVIDERS: return err('provider harus hotel atau transport')
+    # Vercel fallback: an event can invalidate an offer, never decide its stock.
+    booking_events.scheduled_sync(db(),providers=(provider,))
     revision=booking_events.revisions(db())[provider]
     catalog_revision=booking_events.catalog_revisions(db())[provider]
     started=time.monotonic()
@@ -871,15 +1012,28 @@ def addon_revisions(code):
     r=one(code)
     if not r: return err('Booking tidak ditemukan',404)
     if not can_modify_booking(r): return err('Akses ditolak',403)
-    response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()))
+    sync=booking_events.booking_sync_view(db())
+    response=jsonify(revisions=booking_events.revisions(db()),catalogRevisions=booking_events.catalog_revisions(db()),**({'sync':sync} if sync else {}))
     response.headers['Cache-Control']='no-store';return response
+
+def basket_primary_policy(ticket,order):
+    if not ticket or not order or ticket['status']!='PAID' or ticket['source']!='web' or ticket['total']!=order['ticket_total'] or not ticket['paid_at']: return None
+    pct=refund_percent((date.fromisoformat(ticket['visit_date'])-date.today()).days)
+    return ticket['total']*pct//100 if pct else None
 
 @api_bp.get('/bookings/<code>/addons')
 def booking_addons(code):
     r=one(code)
     if not r: return err('Booking tidak ditemukan',404)
     if not can_modify_booking(r): return err('Akses ditolak',403)
-    return jsonify({'code':code, **basket_checkout.result(db(),code)})
+    conn=db();result=basket_checkout.result(conn,code)
+    row=basket_checkout.order(conn,code)
+    if os.getenv('BASKET_CANCEL_ENABLED','')=='true' and result.get('order') and result['status']!='CANCELLED' and basket_checkout.cancellation_eligible(conn,code,row,basket_checkout.items(conn,code)):
+        amount=basket_primary_policy(r,row)
+        result['order'].update(cancelAllEligible=amount is not None,primaryRefundEstimate=amount)
+        for item in result['addons']:
+            if item['state']=='CONFIRMED':item['cancelEligible']=True
+    response=jsonify({'code':code,**result});response.headers['Cache-Control']='no-store';return response
 
 @api_bp.post('/bookings/<code>/addons/reconcile')
 def reconcile_basket(code):
@@ -895,10 +1049,37 @@ def refund_unfulfilled_addons(code):
     if not can_modify_booking(r): return err('Akses ditolak',403)
     b=request.get_json(silent=True)
     requested=b.get('itemIds') if isinstance(b,dict) else None
-    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not isinstance(i,str) or not re.fullmatch(r'[0-9a-f]{32}',i) for i in requested) or len(set(requested))!=len(requested) or b.get('consent') is not True:
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not basket_checkout.valid_item_id(i) for i in requested) or len(set(requested))!=len(requested) or b.get('consent') is not True:
         return err('Pilih layanan gagal dan konfirmasi refund simulasi',400,'INVALID_REFUND_REQUEST')
     out,error=basket_checkout.refund_unfulfilled(db(),code,requested,now_iso)
     if error: return jsonify({**out,'code':error,'message':'Refund belum dapat dicatat. Status gagal dan belum dibayar harus diverifikasi oleh provider.'}),409
+    return jsonify(out)
+
+@api_bp.post('/bookings/<code>/addons/cancel')
+def cancel_confirmed_addons(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    if (r['source'] or 'web')!='web': return err('Pesanan partner dikelola origin',409)
+    body=request.get_json(silent=True)
+    requested=body.get('itemIds') if isinstance(body,dict) else None
+    if not isinstance(requested,list) or not 1<=len(requested)<=basket_checkout.MAX_ITEMS or any(not basket_checkout.valid_item_id(i) for i in requested) or len(set(requested))!=len(requested) or body.get('consent') is not True:
+        return err('Pilih layanan dan konfirmasi pembatalan simulasi',400,'INVALID_CANCEL_REQUEST')
+    out,error=basket_checkout.cancel_confirmed_addons(db(),code,requested,now_iso)
+    if error: return jsonify({**out,'code':error}),409
+    return jsonify(out)
+
+@api_bp.post('/bookings/<code>/basket/cancel')
+def cancel_paid_basket(code):
+    r=one(code)
+    if not r: return err('Booking tidak ditemukan',404)
+    if not can_modify_booking(r): return err('Akses ditolak',403)
+    if (r['source'] or 'web')!='web': return err('Pesanan partner dikelola origin',409)
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or body.get('consent') is not True or body.get('cancelAll') is not True:
+        return err('Konfirmasi pembatalan seluruh keranjang wajib',400,'INVALID_CANCEL_REQUEST')
+    out,error=basket_checkout.cancel_whole_basket(db(),code,now_iso,basket_primary_policy)
+    if error:return jsonify({**out,'code':error}),409
     return jsonify(out)
 
 @api_bp.post('/bookings/<code>/checkout')
@@ -916,7 +1097,10 @@ def checkout_basket(code):
     method=b['payment'].get('method')
     if not isinstance(method,str) or method not in PAYMENT_METHODS: return err('Metode pembayaran tidak valid')
     reqs=b.get('addons',[])
-    if not isinstance(reqs,list) or not 1<=len(reqs)<=basket_checkout.MAX_ITEMS:
+    retry_from=b.get('retryFrom')
+    if retry_from is not None and (b.get('reviewConsent') is not True or not isinstance(retry_from,str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}',retry_from)):
+        return err('Persetujuan perubahan keranjang wajib',400,'REVIEW_CONSENT_REQUIRED')
+    if not isinstance(reqs,list) or not (0 if retry_from else 1)<=len(reqs)<=basket_checkout.MAX_ITEMS:
         return err('Pilih 1 sampai 6 add-on atau gunakan pembayaran tiket saja')
     seen=set();clean=[]
     for a in reqs:
@@ -937,12 +1121,16 @@ def checkout_basket(code):
     if not basket_checkout.order(db(),code) and any(a['provider'] not in addons.configured() for a in clean):
         return err('Add-on belum tersedia',503,'ADDON_NOT_CONFIGURED')
     customer={'name':r['name'],'phone':phone.strip(),'email':r['email']}
-    out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso)
+    if not basket_checkout.order(db(),code):
+        booking_events.scheduled_sync(db(),providers=tuple(sorted({a['provider'] for a in clean})),force=True)
+    out,error=basket_checkout.checkout(db(),code,clean,method,customer,now_iso,retry_from=retry_from)
+    if error=='ADDON_LINE_LIMIT':
+        return err('Maksimal tiga layanan tambahan per jenis',400,'ADDON_LINE_LIMIT')
     if error:
         return jsonify({**out,'code':error,'message':'Pesanan berbeda, tidak aktif, atau membutuhkan pemeriksaan; tidak ada pembayaran baru.'}),409
     out['booking']=booking(one(code))
     if out['status']=='REVIEW_REQUIRED':
-        return jsonify({**out,'code':'BASKET_REVIEW_REQUIRED','message':'Add-on tidak dapat ditahan sesuai pilihan. Belum dibayar. Batalkan pesanan ini dan pilih ulang.'}),409
+        return jsonify({**out,'code':'BASKET_REVIEW_REQUIRED','message':'Add-on tidak dapat ditahan sesuai pilihan. Belum dibayar. Periksa ulang pilihan dan harga atau batalkan pesanan.'}),409
     if out['status'] in ('PREPARING','UNKNOWN_BEFORE_PAYMENT','PAID_CONFIRMING','RECOVERING'):
         return jsonify({**out,'code':'BASKET_PROCESSING','message':'Status keranjang belum pasti. Jangan buat pembayaran baru; periksa status pesanan.'}),503
     return jsonify(out)
@@ -958,7 +1146,13 @@ def cancel_booking(code):
     conn.execute('BEGIN IMMEDIATE')
     if not basket_checkout.safe_to_cancel(conn,code):
         conn.rollback(); return err('Keranjang sedang diproses atau perlu rekonsiliasi',409,'BASKET_EXISTS')
-    cur=conn.execute("UPDATE bookings SET status='EXPIRED',updated_at=? WHERE code=? AND status='PENDING'",(now_iso(),code))
+    # Explicit cancellation keeps the old wire status EXPIRED but journals release.
+    stamp=now_iso()
+    cur=conn.execute("UPDATE bookings SET status='EXPIRED',updated_at=? WHERE code=? AND status='PENDING'",(stamp,code))
+    if cur.rowcount==1 and r['expires_at'] and r['expires_at']>stamp and not (r['source'] or 'web').startswith('interop:'):
+        conn.execute("""INSERT INTO canonical_booking_event_outbox(event_type,resource_id,visit_date,quantity,status,previous_status,previous_date,payment_state,occurred_at)
+            VALUES('booking.changed',?,?,?,'released','awaiting_payment',?,'unpaid',strftime('%Y-%m-%dT%H:%M:%fZ','now'))""",
+            (str(r['destination_id']),r['visit_date'],r['qty'],r['visit_date']))
     conn.commit()
     if cur.rowcount!=1: return err('Status pesanan berubah',409)
     return jsonify(booking(one(code)))
@@ -1459,15 +1653,55 @@ CORS(app, resources={r"/api/*": {
 import interop
 interop.attach(api_bp, dict(db=db, current_partner=current_partner, check_partner_rate_limit=check_partner_rate_limit,
     unit_price=unit_price, sold=sold, expire_stale=expire_stale, now_iso=now_iso, new_code=new_code,
-    parse_visit=parse_visit, db_path=lambda: DB))
+    parse_visit=parse_visit, refund_percent=refund_percent, db_path=lambda: DB))
 
 @api_bp.get('/readiness')
 def readiness():
-    durable = db_turso.is_durable()
+    durable = (not STAGING_RUNTIME or _ensure_staging_database()) and db_turso.is_durable()
     configured = bool(parse_partner_keys().get('hotel')) and len(os.getenv('INTEROP_OFFER_SIGNING_KEY', '')) >= 32
     ready = bool(durable and configured)
     return jsonify(service='wisata', contract='0.2.0', durableStorage=durable,
                    hotelPartnerConfigured=configured, ready=ready, simulation=True), 200 if ready else 503
+
+# Keep the deployed staging process alive even if the remote DB is temporarily
+# unavailable. All DB-dependent API requests fail closed until atomic init succeeds.
+_staging_init_lock = threading.Lock()
+_staging_initialized = False
+_staging_init_retry_at = 0.0
+
+def _ensure_staging_database():
+    global _staging_initialized, _staging_init_retry_at
+    if _staging_initialized:
+        return True
+    with _staging_init_lock:
+        if _staging_initialized:
+            return True
+        if time.monotonic() < _staging_init_retry_at:
+            return False
+        try:
+            init()
+        except Exception as exc:
+            app.logger.warning('Staging initialization unavailable: %s', type(exc).__name__)
+            _staging_init_retry_at = time.monotonic() + 30
+            return False
+        _staging_initialized = True
+        return True
+
+@app.before_request
+def staging_database_gate():
+    if not STAGING_RUNTIME or not request.path.startswith('/api/'):
+        return None
+    if request.method == 'OPTIONS' or request.path in ('/api/health','/api/v1/health','/api/readiness','/api/v1/readiness'):
+        return None
+    if request.method == 'GET' and request.path == '/api/v1/interop/booking-events':
+        # The reader authenticates and queries the existing Turso journal. Cold starts
+        # must not run schema setup or seeding while serving this read-only route.
+        return None
+    if re.fullmatch(r'/api(?:/v1)?/interop/(?:capabilities|offers|holds(?:/[^/]+(?:/confirm|/release|/cancel)?)?)', request.path) and not current_partner():
+        return jsonify(code='UNAUTHORIZED',message='Partner token required.'), 401
+    if not _ensure_staging_database():
+        return jsonify(code='INTEROP_NOT_CONFIGURED',message='Staging database unavailable.'), 503
+    return None
 
 @app.before_request
 def production_safety():
@@ -1487,6 +1721,18 @@ def production_safety():
             return err('Perubahan tanggal belum tersedia pada deployment ini', 503)
     return None
 
+@api_bp.get('/interop/log')
+def canonical_interop_log():
+    auth=request.headers.get('Authorization','')
+    other=set(parse_partner_keys().values())|{ADMIN_TOKEN}
+    for name,value in os.environ.items():
+        if name=='BOOKING_EVENT_FEED_KEYS':
+            other.update(x.split(':',1)[1].strip() for x in value.split(',') if ':' in x)
+        elif (name.endswith('_TOKEN') or name.endswith('_SECRET') or name.endswith('_PASSWORD')) and name!='INTEROP_LOG_READ_TOKEN':other.add(value)
+    if not admin_only() and not (auth.startswith('Bearer ') and interop_log.authorized(auth[7:],other)):
+        return err('Akses ditolak',403)
+    return interop_log.respond(db())
+
 booking_events.register(api_bp,db,admin_only)
 app.register_blueprint(api_bp, url_prefix='/api')
 app.register_blueprint(api_bp, url_prefix='/api/v1', name='api_v1')
@@ -1498,9 +1744,42 @@ def verify_vercel_target():
     if IS_VERCEL and os.getenv('VERCEL_ENV') == 'preview':
         raise RuntimeError('Shared-project preview runtime disabled; use isolated staging')
 
+    if not IS_VERCEL:
+        return
+    # Explicit opt-in for the separate staging project, with no production fallback.
+    staging_database = 'libsql://jogjawisata-interop-staging-prophetic-leo-tp5sp7.aws-ap-southeast-1.turso.io'
+    marker = os.getenv('WISATA_STAGING_ONLY') == 'true'
+    if not marker:
+        if db_turso.TURSO_DATABASE_URL == staging_database:
+            raise RuntimeError('Staging database requires isolated staging marker')
+        return
+    if os.getenv('VERCEL_ENV') != 'production' or db_turso.TURSO_DATABASE_URL != staging_database or not db_turso.is_turso_configured():
+        raise RuntimeError('Isolated staging database target not approved')
+    if len(os.getenv('SECRET_KEY','')) < 32 or len(os.getenv('INTEROP_OFFER_SIGNING_KEY','')) < 32:
+        raise RuntimeError('Staging signing and session configuration required')
+    peers = {'HOTEL':'https://jogjastay-interop-02.jogjawisata.workers.dev',
+             'TRANSPORT':'https://jogjatrans-interop-02.jogjawisata.workers.dev'}
+    for name, origin in peers.items():
+        # Missing catalog URL would activate the ordinary production fallback.
+        if os.getenv(name+'_API_URL') not in ('', origin):
+            raise RuntimeError('Explicit staging catalogue origin required')
+        addon = os.getenv('ADDON_'+name+'_URL','')
+        if addon not in ('',origin):
+            raise RuntimeError('Non-staging add-on origin refused')
+        if os.getenv('ADDON_ENABLED','').strip().lower() == 'true' and addon != origin:
+            raise RuntimeError('Both staging add-on origins required')
+    if os.getenv('BOOKING_EVENT_SCOPE','') not in ('','staging'):
+        raise RuntimeError('Non-staging event scope refused')
+    if any(os.getenv(flag,'')=='true' for flag in ('BOOKING_EVENT_SYNC_ENABLED','CATALOG_EVENT_SYNC_ENABLED','BASKET_RECOVERY_ENABLED')) and os.getenv('BOOKING_EVENT_SCOPE') != 'staging':
+        raise RuntimeError('Staging event scope required')
+    if os.getenv('WEBHOOK_URLS','').strip():
+        raise RuntimeError('Webhooks disabled on isolated staging')
+
+
 verify_vercel_target()
 if IS_VERCEL and (not db_turso.is_turso_configured() or len(os.getenv('SECRET_KEY', '')) < 32):
     raise RuntimeError('Persistent database and secure session key required on Vercel')
-init()
+if not STAGING_RUNTIME:
+    init()
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5000)), debug=not IS_VERCEL)
