@@ -1690,6 +1690,10 @@ def staging_database_gate():
         return None
     if request.method == 'OPTIONS' or request.path in ('/api/health','/api/v1/health','/api/readiness','/api/v1/readiness'):
         return None
+    if request.method == 'GET' and request.path == '/api/v1/interop/booking-events':
+        # The reader authenticates and queries the existing Turso journal. Cold starts
+        # must not run schema setup or seeding while serving this read-only route.
+        return None
     if re.fullmatch(r'/api(?:/v1)?/interop/(?:capabilities|offers|holds(?:/[^/]+(?:/confirm|/release|/cancel)?)?)', request.path) and not current_partner():
         return jsonify(code='UNAUTHORIZED',message='Partner token required.'), 401
     if not _ensure_staging_database():
