@@ -209,7 +209,10 @@ def handle_cors_and_request_id(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
-    if re.match(r'^/api(?:/v1)?/interop/',request.path):
+    # Canonical staging GET must not persist even best-effort interop telemetry.
+    # Preserve ordinary traces for every other route and environment.
+    reader_get = STAGING_RUNTIME and request.method == 'GET' and request.path == '/api/v1/interop/booking-events'
+    if not reader_get and re.match(r'^/api(?:/v1)?/interop/',request.path):
         interop_monitor.incoming(response,getattr(g,'event_peer',None) or current_partner(),db)
     if (getattr(g,'interop_records',[]) or getattr(g,'canonical_logs',[])) and (not STAGING_RUNTIME or _staging_initialized) and (not IS_VERCEL or db_turso.is_durable()):
         interop_monitor.flush(lambda: db_turso.connect(DB))
